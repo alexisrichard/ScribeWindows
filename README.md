@@ -1,8 +1,31 @@
 # Scribe for Windows
 
-Scribe records Teams and in-person meetings, transcribes them on your PC with
-[whisper.cpp](https://github.com/ggml-org/whisper.cpp), and writes markdown notes into an
-Obsidian vault. No audio and no text leave the PC. No bot joins the call. No subscription.
+Scribe records Teams and in-person meetings and transcribes them on your PC with
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp). It writes one raw transcript per meeting
+into an Obsidian vault. No audio and no text leave the PC. No bot joins the call. No
+subscription.
+
+## Install with Claude or Codex
+
+On the Windows PC, open Claude Code, Codex, or another AI assistant that can run commands.
+Give it this request:
+
+> Install and configure Scribe on this PC. Follow
+> https://github.com/alexisrichard/ScribeWindows/blob/main/docs/AGENT-SETUP.md
+
+The assistant checks the PC, asks you some questions, installs Scribe, and tests it with you.
+Then, if you want it, it configures organized notes for your job.
+
+## Two layers: transcripts and notes
+
+1. **Scribe, this program.** It records, transcribes on the PC, and writes the raw transcript
+   into `_scribe/transcripts/<year>/` of the vault. It uses no AI service.
+2. **Organized notes, optional.** An AI assistant reads the raw transcripts and writes the
+   notes: a note per meeting with the decisions and the actions, and notes for people,
+   projects and registers. It follows a procedure in the vault (`_scribe/treatment.md`), from
+   the starter kit in [vault-kit/](vault-kit/). Scribe does not do this part. **With this layer,
+   the text of each meeting goes to the provider of the assistant.** Check that your employer
+   allows it.
 
 > **Status: v0.1, not yet tested on a real PC.** The code builds and its tests pass on Windows
 > CI, and CI transcribes a synthetic voice end to end. The audio capture of a real call is not
@@ -20,7 +43,7 @@ Obsidian vault. No audio and no text leave the PC. No bot joins the call. No sub
 Tell the participants that you record, and ask for their consent. In many countries, a
 recording without the knowledge of the participants is illegal.
 
-## Download and install
+## Install without an assistant
 
 1. Open the [latest release](https://github.com/alexisrichard/ScribeWindows/releases/latest).
 2. Download `ScribeWindows-<version>.zip` (under "Assets") and extract it.
@@ -45,7 +68,8 @@ src/Scribe.Core/        portable logic of the app: job contract, WAV, alignment,
 tests/                  .NET tests (run on Windows and macOS), end-to-end test script
 pipeline/               the transcription pipeline (Python)
 installer/              install.ps1, config template, package build
-docs/                   architecture, decisions, capture specification, test procedure
+docs/                   architecture, decisions, capture specification, test procedure, AGENT-SETUP.md
+vault-kit/              starter files for the organized notes (copied into a vault)
 ```
 
 ## Development

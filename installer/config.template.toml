@@ -22,7 +22,7 @@ cal     = "scribe-cal"   # no calendar helper on Windows yet: notes are untitled
 # language detector: the user picks the language in the menu, and the app sends it with
 # language_source "user" (W-08). This value is the first choice of the menu, and the language
 # of a recovered job, which the note then marks as uncertain.
-default_language = "fr"
+default_language = "{{LANGUAGE}}"
 
 [transcribe.whisper]
 binary      = "{{INSTALL}}/bin/whisper/whisper-cli.exe"

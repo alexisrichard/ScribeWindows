@@ -54,8 +54,11 @@ jobs:
         run: |
           $zip = Get-ChildItem dist/ScribeWindows-*.zip | Select-Object -First 1
           Expand-Archive $zip.FullName -DestinationPath "$env:RUNNER_TEMP/pkg"
-          & "$env:RUNNER_TEMP/pkg/install.ps1" -Unattended -NoLaunch -WhisperModel tiny `
+          & "$env:RUNNER_TEMP/pkg/install.ps1" -Unattended -NoLaunch -WhisperModel tiny -Language en `
               -Vault "$env:RUNNER_TEMP/vault"
+          $config = Join-Path $env:USERPROFILE '.config/scribe/config.toml'
+          if (-not (Select-String -Path $config -SimpleMatch 'default_language = "en"' -Quiet)) { throw '-Language did not reach the config' }
+          if (-not (Test-Path "$env:RUNNER_TEMP/pkg/vault-kit/_scribe/treatment.md")) { throw 'the vault kit is missing from the package' }
       - name: transcribe a synthetic meeting
         shell: powershell   # Windows PowerShell 5.1: it has System.Speech for the test voice
         run: ./tests/e2e/transcribe-synthetic.ps1 -Vault "$env:RUNNER_TEMP/vault"

@@ -21,6 +21,7 @@ PLACEHOLDERS = {
     "{{INSTALL}}": "~/AppData/Local/Scribe",
     "{{WHISPER_MODEL}}": "ggml-large-v3-turbo.bin",
     "{{THREADS}}": "8",
+    "{{LANGUAGE}}": "fr",
 }
 
 # Keys that the capture app (C#, src/Scribe.Core/ScribeConfig.cs) reads, not the

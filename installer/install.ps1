@@ -26,6 +26,9 @@ param(
     # large-v3-turbo is the production model (D-21). tiny is for tests only.
     [ValidateSet('large-v3-turbo', 'tiny')]
     [string]$WhisperModel = 'large-v3-turbo',
+    # The first language of the menu, and the language of a recovered job.
+    [ValidateSet('fr', 'en')]
+    [string]$Language = 'fr',
     # Use the NVIDIA CUDA build of whisper.cpp (download of about 740 MB).
     [switch]$Cuda,
     [switch]$NoLaunch,
@@ -232,7 +235,8 @@ Get-Verified 'titanet' (Join-Path $InstallDir 'models\nemo_en_titanet_small.onnx
 
 Step 'configuration'
 if (Test-Path $ConfigPath) {
-    Write-Host "    keeping $ConfigPath"
+    # -Vault and -Language apply to a new config only. Change an existing one in the file.
+    Write-Host "    keeping $ConfigPath (-Vault and -Language apply to a new config only)"
 }
 else {
     if (-not $Vault) {
@@ -251,6 +255,7 @@ else {
     $text = $text.Replace('{{INSTALL}}', (To-TomlPath $InstallDir))
     $text = $text.Replace('{{WHISPER_MODEL}}', $modelFile)
     $text = $text.Replace('{{THREADS}}', "$threads")
+    $text = $text.Replace('{{LANGUAGE}}', $Language)
     if ($text -match '\{\{') { throw 'config.template.toml has a placeholder that install.ps1 does not fill' }
     New-Item -ItemType Directory -Force -Path (Split-Path $ConfigPath) | Out-Null
     # UTF-8 without a byte order mark: TOML parsers can refuse a BOM.

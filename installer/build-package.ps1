@@ -42,6 +42,8 @@ finally { Pop-Location }
 
 Copy-Item (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'config.template.toml') $stage
 Copy-Item (Join-Path $PSScriptRoot 'README.txt') $stage
+# The starter files for the note treatment (docs/AGENT-SETUP.md, phase 4).
+Copy-Item (Join-Path $root 'vault-kit') $stage -Recurse
 
 $zip = Join-Path $Output "ScribeWindows-$version.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue

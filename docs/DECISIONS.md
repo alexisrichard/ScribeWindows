@@ -101,3 +101,20 @@ is visible in the menu and in the notification. A silent guess is not.
 
 **Open.** A probe based on whisper.cpp (`--detect-language`) can replace the declaration. It
 needs a calibration on real meetings before it may pin a language.
+
+### W-09 — An AI assistant installs Scribe, and the note treatment is a kit (2026-12-11)
+
+**Context.** Users install Scribe on their own PCs, often without help. Scribe writes raw
+transcripts only (D-05). Organized notes need judgment about the user's job, and an AI
+assistant writes them well when it follows a written procedure in the vault.
+
+**Decision.** `docs/AGENT-SETUP.md` is a procedure for an AI assistant: check the PC, ask the
+install questions, run `install.ps1` with parameters, test, then configure the treatment if the
+user wants it. `AGENTS.md` at the root points to it. The package carries `vault-kit/`: the
+vault instructions, `_scribe/treatment.md` with placeholders, and three starter registers. The
+assistant fills the placeholders from an interview about the user's job.
+
+**Why.** `install.ps1` stays the only install logic: the assistant only passes parameters. The
+treatment stays outside Scribe, so Scribe keeps its rule that no text leaves the PC. The user
+chooses the treatment, and the guide tells the user that the text then goes to the provider of
+the assistant.

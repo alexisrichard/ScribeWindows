@@ -1,6 +1,6 @@
 [project]
 name = "scribe-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 description = "scribe pipeline worker: job folders in, vault notes and archived audio out"
 requires-python = ">=3.12"
 dependencies = [

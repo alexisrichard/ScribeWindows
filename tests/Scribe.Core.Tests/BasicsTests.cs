@@ -196,7 +196,8 @@ public class ConfigTests
         // The same file that install.ps1 fills and that the pipeline tests read.
         var text = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "config.template.toml"))
             .Replace("{{VAULT}}", "C:/Vault").Replace("{{INSTALL}}", "C:/Scribe")
-            .Replace("{{WHISPER_MODEL}}", "ggml-tiny.bin").Replace("{{THREADS}}", "4");
+            .Replace("{{WHISPER_MODEL}}", "ggml-tiny.bin").Replace("{{THREADS}}", "4")
+            .Replace("{{LANGUAGE}}", "en");
         Assert.DoesNotContain("{{", text);
         var config = ScribeConfig.Parse(text);
         Assert.Equal("C:/Scribe/venv/Scripts/scribe.exe", config.ScribeCommand);
@@ -204,6 +205,7 @@ public class ConfigTests
         Assert.Equal(30, config.HeartbeatS);
         Assert.Equal(["fr", "en"], config.Languages);
         Assert.Contains(config.DefaultLanguage, config.Languages);
+        Assert.Equal("en", config.DefaultLanguage);   // install.ps1 -Language reaches the app
     }
 
     [Fact]

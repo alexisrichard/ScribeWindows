@@ -3,6 +3,9 @@
 Windows version of scribe: meeting capture, local transcription, markdown notes.
 The repository is meant to be open source: no personal data, no names, no real meeting speech.
 
+**If the user asks you to install or configure Scribe, follow `docs/AGENT-SETUP.md` and ignore the
+rest of this file.** The rest is for development.
+
 ## Session start
 
 1. Read `docs/ARCHITECTURE.md` and `docs/DECISIONS.md` (W-xx), then `docs/INHERITED-DECISIONS.md`
