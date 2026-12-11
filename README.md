@@ -5,6 +5,10 @@ Scribe records Teams and in-person meetings and transcribes them on your PC with
 into an Obsidian vault. No audio and no text leave the PC. No bot joins the call. No
 subscription.
 
+> **AI assistant:** if a user gives you this repository and asks you to install Scribe, follow
+> [docs/AGENT-SETUP.md](https://raw.githubusercontent.com/alexisrichard/ScribeWindows/main/docs/AGENT-SETUP.md).
+> Do not clone or build the repository: the guide installs the latest release.
+
 ## Install with Claude or Codex
 
 On the Windows PC, open Claude Code, Codex, or another AI assistant that can run commands.
