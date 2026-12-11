@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Portable code: no Windows API. It builds and tests on macOS and Windows. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Tomlyn" Version="0.19.0" />
+    <InternalsVisibleTo Include="Scribe.Core.Tests" />
+  </ItemGroup>
+</Project>

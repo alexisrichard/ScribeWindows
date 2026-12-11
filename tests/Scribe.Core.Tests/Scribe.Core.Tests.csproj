@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <!-- A development machine can have only a newer runtime. -->
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <PropertyGroup>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageReference Include="JsonSchema.Net" Version="7.3.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The pipeline's schema: the contract test validates every meta.json against it. -->
+    <None Include="../../pipeline/src/scribe_pipeline/schemas/job-meta.schema.json"
+          Link="job-meta.schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../installer/config.template.toml"
+          Link="config.template.toml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Scribe.Core/Scribe.Core.csproj" />
+  </ItemGroup>
+</Project>

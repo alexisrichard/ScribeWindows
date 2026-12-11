@@ -1,0 +1,74 @@
+# Every check runs on Windows: the app targets Windows, and the pipeline's file locks and
+# renames behave differently there. A green macOS run proves nothing about them.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dotnet:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build ScribeWindows.slnx -c Release
+      - run: dotnet test ScribeWindows.slnx -c Release --no-build
+
+  pipeline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: ffmpeg for the tests that decode audio
+        run: choco install ffmpeg -y --no-progress
+      - name: pytest
+        working-directory: pipeline
+        run: |
+          uv sync --frozen
+          uv run --frozen pytest -q
+
+  package-and-e2e:
+    # Builds the package that a user installs, installs it on a clean runner, and transcribes
+    # a synthetic voice through the real pipeline: whisper.cpp, VAD, the note in the vault.
+    needs: [dotnet, pipeline]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: astral-sh/setup-uv@v6
+      - name: build the package
+        shell: pwsh
+        run: ./installer/build-package.ps1
+      - name: install it (small model for speed)
+        shell: powershell   # Windows PowerShell 5.1: the version that every PC has, and the one install.ps1 must run on
+        run: |
+          $zip = Get-ChildItem dist/ScribeWindows-*.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath "$env:RUNNER_TEMP/pkg"
+          & "$env:RUNNER_TEMP/pkg/install.ps1" -Unattended -NoLaunch -WhisperModel tiny `
+              -Vault "$env:RUNNER_TEMP/vault"
+      - name: transcribe a synthetic meeting
+        shell: powershell   # Windows PowerShell 5.1: it has System.Speech for the test voice
+        run: ./tests/e2e/transcribe-synthetic.ps1 -Vault "$env:RUNNER_TEMP/vault"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ScribeWindows-package
+          path: dist/ScribeWindows-*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-logs
+          path: |
+            ~/.local/state/scribe
+            ~/Scribe/failed

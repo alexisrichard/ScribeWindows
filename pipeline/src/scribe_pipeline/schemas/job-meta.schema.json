@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scribe.local/schemas/job-meta.schema.json",
+  "title": "scribe job metadata",
+  "description": "Written last into a job folder; its presence is the completion signal.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "job_id",
+    "source",
+    "started_at",
+    "ended_at",
+    "tracks",
+    "language"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Mandatory. Capture sources diverge over time; version the contract."
+    },
+    "job_id": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[a-z0-9]{6}$",
+      "description": "ISO8601 UTC start plus a short random suffix, e.g. 2026-08-14T093012Z-a1b2c3"
+    },
+    "source": {
+      "enum": [
+        "mac",
+        "usb",
+        "manual",
+        "windows"
+      ],
+      "description": "mac = macOS capture app; windows = Windows capture app; manual = hand-enqueued via `scribe process`, treated like usb (no capture-app fields) but with an exact clock."
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "ended_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "time_source": {
+      "enum": [
+        "exact",
+        "user",
+        "derived-from-mtime"
+      ],
+      "description": "Provenance of started_at/ended_at. Phone exports only carry export time; 'derived-from-mtime' tells a reader that the date is suspect. Live capture (mac, windows) is 'exact'."
+    },
+    "tracks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "role"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Relative to the job folder"
+          },
+          "role": {
+            "enum": [
+              "mic",
+              "sys",
+              "single"
+            ],
+            "description": "mic -> labelled 'Me', sys -> labelled 'Them', single -> unlabelled"
+          },
+          "sample_rate": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "language": {
+      "type": "string",
+      "default": "fr",
+      "description": "Pinned before transcription, always (D-10). Must be a key of the config's [transcribe.locales]."
+    },
+    "language_source": {
+      "enum": [
+        "user",
+        "detected",
+        "default"
+      ],
+      "description": "How the language pin was chosen. 'default' = the capture side only knew the configured default; this pipeline has no detector, so the default stands and the note carries language_uncertain: true (D-28). Never a silent guess."
+    },
+    "trigger_app": {
+      "type": "string",
+      "description": "mac and windows. Human-readable name of the captured app."
+    },
+    "bundle_id": {
+      "type": "string",
+      "description": "mac only. The tapped process."
+    },
+    "process_name": {
+      "type": "string",
+      "description": "windows only. Executable name of the captured process tree root, for example ms-teams.exe."
+    },
+    "device_id": {
+      "type": "string",
+      "description": "usb only. Volume UUID of the source recorder."
+    },
+    "source_filename": {
+      "type": "string",
+      "description": "usb only. Original filename on the device, for the ingest manifest."
+    },
+    "calendar": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Null when no event matched. Ambiguous matches attach all candidates rather than guessing (pipeline stage 5, enrich).",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "organiser": {
+          "type": "string"
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "description": "Populated instead of the above when several events overlap ambiguously.",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "description": "Free text from the capture side, e.g. 'finalized after daemon crash'."
+    },
+    "num_speakers": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Hint for the diarize stage on single-track jobs. Default from config."
+    }
+  }
+}

@@ -1,0 +1,671 @@
+"""The pipeline stages, in order.
+
+Each stage is a function (cfg, job) -> dict; the returned dict is recorded in
+progress.json alongside the completion timestamp. Stages communicate through
+files in the job's work/ directory, never through memory — that is what makes
+a resumed job re-enter cleanly at the first incomplete stage.
+
+Engine note: there is no VAD or downsample *stage*. Both are whisper's input
+requirements, not the pipeline's, so they live inside the whisper adapter in
+engines.py (D-21). VAD stays mandatory there (D-11). That adapter — not
+whisper.cpp — is what keeps timestamps in original-audio time: whisper remaps
+its VAD *segment* offsets and leaves the *token* offsets in filtered time, so
+`engines._shift_into_segment` is the only thing standing between this pipeline
+and silently drifting word stamps.
+"""
+
+from __future__ import annotations
+
+import importlib.resources
+import json
+import logging
+import shutil
+from pathlib import Path
+
+import jsonschema
+
+from . import engines, quality
+from .config import Config
+from .jobs import Job
+from .util import (
+    ToolError,
+    atomic_write_json,
+    ffprobe_duration_s,
+    parse_iso,
+    read_json,
+    rename_with_retry,
+    run,
+    sha256_file,
+)
+
+log = logging.getLogger("scribe")
+
+ROLE_LABELS = {"mic": "Me", "sys": "Them", "single": None}
+
+
+class StageError(Exception):
+    """A stage failed in a way a human needs to look at."""
+
+
+def _load_schema() -> dict:
+    ref = importlib.resources.files("scribe_pipeline") / "schemas" / "job-meta.schema.json"
+    return json.loads(ref.read_text(encoding="utf-8"))
+
+
+# --- 1. validate -------------------------------------------------------------
+
+def validate(cfg: Config, job: Job) -> dict:
+    try:
+        meta = job.meta()
+    except (json.JSONDecodeError, OSError) as e:
+        raise StageError(f"meta.json unreadable: {e}") from e
+
+    try:
+        jsonschema.validate(meta, _load_schema())
+    except jsonschema.ValidationError as e:
+        raise StageError(f"meta.json fails schema: {e.message}") from e
+
+    if meta["job_id"] != job.id:
+        raise StageError(f"meta job_id '{meta['job_id']}' does not match folder name '{job.id}'")
+
+    for track in meta["tracks"]:
+        # The contract says "relative to the job folder" — enforce it, or a
+        # crafted meta.json could point stages at arbitrary paths.
+        if Path(track["file"]).name != track["file"]:
+            raise StageError(f"track file must be a bare filename: {track['file']!r}")
+        audio = job.path / track["file"]
+        if not audio.exists():
+            raise StageError(f"track file missing: {track['file']}")
+        if audio.stat().st_size == 0:
+            raise StageError(f"track file empty: {track['file']}")
+        if expected := track.get("sha256"):
+            actual = sha256_file(audio)
+            if actual != expected:
+                raise StageError(
+                    f"checksum mismatch on {track['file']}: meta says {expected[:12]}…, file is {actual[:12]}…"
+                )
+
+    roles = [t["role"] for t in meta["tracks"]]
+    if len(set(roles)) != len(roles):
+        raise StageError(f"duplicate track roles: {roles}")
+    # A one-track job is role "single", never "mic". A lone "mic" track passes
+    # the schema, publishes, and is silently never diarized (diarize gates on
+    # roles == ["single"]): the whole room becomes "Me". Refuse it here, where
+    # a human sees it in failed/. A two-track job is exactly mic + sys.
+    if sorted(roles) not in (["single"], ["mic", "sys"]):
+        raise StageError(f"track roles must be ['single'] or ['mic', 'sys'], got {roles}")
+
+    # The pin guard (D-10): only a configured language reaches whisper's -l
+    # flag. A value such as "auto" would make whisper detect the language itself.
+    if meta["language"] not in cfg.locales:
+        raise StageError(
+            f"language '{meta['language']}' has no locale mapping in config [transcribe.locales]"
+        )
+
+    return {"tracks": roles}
+
+
+# --- 2. probe ----------------------------------------------------------------
+
+def probe(cfg: Config, job: Job) -> dict:
+    """Duration check. Below the floor it is a misfire, not a meeting."""
+    meta = job.meta()
+    durations = {}
+    for track in meta["tracks"]:
+        audio = job.path / track["file"]
+        durations[track["role"]] = ffprobe_duration_s(cfg.tool_ffprobe, audio)
+
+    longest = max(durations.values())
+    if longest < cfg.min_duration_s:
+        raise StageError(
+            f"longest track is {longest:.1f}s, below the {cfg.min_duration_s:.0f}s floor — misfire?"
+        )
+    return {"durations_s": durations}
+
+
+# --- 3. transcribe -----------------------------------------------------------
+
+def transcribe(cfg: Config, job: Job) -> dict:
+    """Each track independently, language/locale pinned from meta (D-10).
+
+    The language comes from meta.json and nothing else. When meta says it is
+    only the configured default (`language_source: "default"`: the capture app
+    cannot know what language a meeting will be in), the default stands and
+    render marks the note `language_uncertain: true` (D-28).
+
+    The source project chose that pin by measured detection (D-20), with
+    probes that only its Apple engine could run. This copy has no detector, so
+    a default pin is always marked uncertain. Never auto-detect inside
+    whisper: a wrong pin is visible on the note, a silent guess is not.
+    """
+    meta = job.meta()
+    job.work.mkdir(exist_ok=True)
+    language = meta["language"]
+    if meta.get("language_source") == "default":
+        log.info("%s: language is the configured default %s (no detector in this "
+                 "build); the note is marked language_uncertain", job.id, language)
+    locale = cfg.locale_for(language)
+    durations = (job.stage_result("probe") or {}).get("durations_s", {})
+
+    stats = {}
+    for track in meta["tracks"]:
+        role = track["role"]
+        out = job.work / f"transcript-{role}.json"
+        if out.exists():
+            log.info("%s: transcript-%s.json already present, skipping", job.id, role)
+            stats[role] = "cached"
+            continue
+
+        result = engines.transcribe_track(
+            cfg, job.path / track["file"],
+            language=language, locale=locale, out=out,
+            work_prefix=job.work / f"whisper-{role}",
+            duration_s=durations.get(role, 3600.0),
+        )
+        stats[role] = f"{len(result['segments'])} segments in {result['elapsed_s']:.1f}s"
+        log.info("%s: transcribed %s with %s (%s)", job.id, role,
+                 result.get("engine", cfg.engine_name), stats[role])
+
+    # Report the engine that produced the bytes, not the one the config names
+    # now: a job interrupted under one model and resumed under another keeps
+    # the first model's cached transcripts.
+    produced_by = sorted({
+        read_json(job.work / f"transcript-{t['role']}.json").get("engine", cfg.engine_name)
+        for t in meta["tracks"]
+    })
+    if len(produced_by) > 1:
+        log.warning("%s: tracks were transcribed by different engines: %s",
+                    job.id, ", ".join(produced_by))
+
+    return {"locale": locale, "language": language, "engine": " + ".join(produced_by),
+            "tracks": stats}
+
+
+# --- 3c. check --------------------------------------------------------------
+
+def check(cfg: Config, job: Job) -> dict:
+    """Refuse to publish a looped transcript (D-21).
+
+    Its own stage rather than a tail on `transcribe`, deliberately: a job whose
+    `transcribe` completed before this check existed resumes *past* transcribe,
+    and a stage name absent from every existing progress.json runs exactly once
+    for old and new jobs alike.
+    """
+    meta = job.meta()
+    durations = (job.stage_result("probe") or {}).get("durations_s", {})
+    checked, loops = {}, {}
+    for track in meta["tracks"]:
+        role = track["role"]
+        transcript = read_json(job.work / f"transcript-{role}.json")
+        finding = quality.find_repetition(
+            transcript["segments"],
+            transcript.get("audio_duration_s") or durations.get(role, 0.0),
+        )
+        if finding is not None:
+            raise StageError(f"{role}: {quality.describe(finding)}")
+        checked[role] = len(transcript["segments"])
+        # A short local loop does not fail the job: merge tags its repeats
+        # and render omits them. Counted here so the omission is on record.
+        repeats = quality.find_loop_runs(transcript["segments"])
+        if repeats:
+            loops[role] = len(repeats)
+            log.warning("%s: %s has %d repeated loop lines, omitted from the note "
+                        "(kept in transcript.json with loop: true)", job.id, role, len(repeats))
+    return {"segments_checked": checked, **({"loop_lines": loops} if loops else {})}
+
+
+# --- 3b. diarize -------------------------------------------------------------
+
+def diarize(cfg: Config, job: Job) -> dict:
+    """Speaker turns for single-track jobs (D-20). An enhancer, never a blocker:
+    any failure logs a warning and the transcript stays unlabelled. Dual-track
+    jobs skip — mic/sys roles are ground truth."""
+    meta = job.meta()
+    roles = [t["role"] for t in meta["tracks"]]
+    if roles != ["single"]:
+        return {"skipped": "dual-track roles are ground truth"}
+    # A re-run must never leave an older run's labels for merge to apply.
+    (job.work / "diarization.json").unlink(missing_ok=True)
+    if not cfg.diarize_enabled:
+        return {"skipped": "disabled in config"}
+
+    from .diarize import run_diarization
+
+    track = meta["tracks"][0]
+    audio = job.path / track["file"]
+    num_speakers = int(meta.get("num_speakers") or cfg.diarize_num_speakers)
+    try:
+        # Embed exactly the sentences merge will emit, so every turn maps 1:1
+        # onto a transcript line (D-21).
+        transcript = read_json(job.work / f"transcript-{track['role']}.json")
+        spans = [(s["start"], s["end"])
+                 for segment in transcript["segments"]
+                 for s in _split_sentences(segment)]
+        turns = run_diarization(cfg, audio, spans, num_speakers)
+    except Exception as e:  # noqa: BLE001 — quality enhancer, never fails the job
+        log.warning("%s: diarization failed (%s); transcript stays unlabelled", job.id, e)
+        return {"skipped": f"failed: {e}"}
+    if not turns:
+        log.warning("%s: diarization produced no turns; transcript stays unlabelled", job.id)
+        return {"skipped": "no turns"}
+
+    job.work.mkdir(exist_ok=True)
+    atomic_write_json(job.work / "diarization.json", {
+        "engine": f"sherpa-onnx {cfg.diarize_embedding_model} per-sentence + k-means",
+        "num_speakers": num_speakers,
+        "turns": turns,
+    })
+    return {"turns": len(turns), "num_speakers": num_speakers}
+
+
+# --- 4. merge ----------------------------------------------------------------
+
+_SENTENCE_ENDINGS = (".", "!", "?", "…")
+
+# Words that end with '.' without ending a sentence: French honorifics and
+# bare numbers ("M. Dupont", "le 3. point"). Small on purpose.
+_ABBREVIATIONS = {"m.", "mme.", "mlle.", "dr.", "st."}
+
+
+def _is_abbreviation(text: str) -> bool:
+    lowered = text.lower()
+    return lowered in _ABBREVIATIONS or (lowered.endswith(".") and lowered[:-1].isdigit())
+
+
+
+def _split_sentences(segment: dict) -> list[dict]:
+    """Split a transcriber result segment into sentence-level segments using
+    word timings. Finer segments interleave better across tracks and read
+    better as transcript lines. Timestamps stay in original-audio time."""
+    words = segment.get("words") or []
+    if not words:
+        return [segment] if segment["text"].strip() else []
+
+    out: list[dict] = []
+    current: list[dict] = []
+    for word in words:
+        current.append(word)
+        # French quotes close as `. »` — strip closing punctuation AND the
+        # (possibly narrow no-break) space that precedes it.
+        stripped = word["text"].rstrip("\u00bb\"')]\u00a0\u202f ")
+        if stripped.endswith(_SENTENCE_ENDINGS) and not _is_abbreviation(stripped):
+            out.append(_sentence_from(current))
+            current = []
+    if current:
+        out.append(_sentence_from(current))
+    return out
+
+
+def _sentence_from(words: list[dict]) -> dict:
+    return {
+        "start": words[0]["start"],
+        "end": words[-1]["end"],
+        "text": " ".join(w["text"] for w in words),
+        "words": words,
+    }
+
+
+def merge(cfg: Config, job: Job) -> dict:
+    """Interleave all tracks' sentences by start time. mic -> Me, sys -> Them (D-13)."""
+    meta = job.meta()
+    merged: list[dict] = []
+    for track in meta["tracks"]:
+        role = track["role"]
+        transcript = read_json(job.work / f"transcript-{role}.json")
+        repeats = set(quality.find_loop_runs(transcript["segments"]))
+        for index, segment in enumerate(transcript["segments"]):
+            for sentence in _split_sentences(segment):
+                merged.append({"role": role, "label": ROLE_LABELS[role], **sentence,
+                               **({"loop": True} if index in repeats else {})})
+
+    # Tag, do not drop: a suppressed line stays in transcript.json with
+    # echo: true and is simply omitted from the note.
+    echo_path = job.work / "echo.json"
+    echoed = 0
+    if echo_path.exists():
+        spans = read_json(echo_path)["suppressed"]
+        for sentence in merged:
+            if sentence["role"] != "mic":
+                continue
+            mid = (sentence["start"] + sentence["end"]) / 2
+            if any(start <= mid <= end for start, end in spans):
+                sentence["echo"] = True
+                echoed += 1
+
+    merged.sort(key=lambda s: s["start"])
+
+    labelled = 0
+    diarization_path = job.work / "diarization.json"
+    if diarization_path.exists():
+        from .diarize import label_segments
+        turns = read_json(diarization_path)["turns"]
+        labelled = label_segments(merged, turns)
+
+    looped = sum(1 for sentence in merged if sentence.get("loop"))
+    atomic_write_json(job.work / "merged.json", {"segments": merged})
+    return {"segments": len(merged), "diarize_labelled": labelled,
+            **({"echo_suppressed": echoed} if echoed else {}),
+            **({"loop_tagged": looped} if looped else {})}
+
+
+# --- 4b. echo ----------------------------------------------------------------
+
+def suppress_echo(cfg: Config, job: Job) -> dict:
+    """Mark mic sentences that are the room echo of a tap line (D-25).
+
+    An enhancer, never a blocker: any failure logs and leaves the transcript
+    untouched, exactly like diarize. Nothing is deleted — merge tags the
+    sentences and render omits them from the note.
+    """
+    meta = job.meta()
+    roles = [t["role"] for t in meta["tracks"]]
+    if roles != ["mic", "sys"] and set(roles) != {"mic", "sys"}:
+        return {"skipped": "not a dual-track job"}
+    if not cfg.echo_enabled:
+        return {"skipped": "disabled in config"}
+
+    out = job.work / "echo.json"
+    out.unlink(missing_ok=True)      # a failed re-run must not leave stale spans
+    try:
+        from .echo import detect
+        result = detect(cfg, job, meta)
+    except Exception as error:                                # noqa: BLE001
+        log.warning("%s: echo detection failed (%s); transcript keeps both copies",
+                    job.id, error)
+        return {"skipped": f"failed: {error}"}
+
+    if "suppressed" not in result:
+        return result
+    atomic_write_json(out, result)
+    log.info("%s: echo — %d duplicate mic lines, %d suppressed, %d kept by the audio veto",
+             job.id, result["duplicates"], len(result["suppressed"]), result["vetoed"])
+    return {"duplicates": result["duplicates"],
+            "suppressed": len(result["suppressed"]),
+            "vetoed": result["vetoed"]}
+
+
+# --- 5. enrich ---------------------------------------------------------------
+
+def enrich(cfg: Config, job: Job) -> dict:
+    """Calendar lookup via the `[tools].cal` helper. Absence of calendar
+    access is not a failure — a missing helper, a crash, or output that is not
+    JSON all give an untitled note. Ambiguous overlap attaches all candidates
+    rather than guessing (stage 5)."""
+    meta = job.meta()
+    started = parse_iso(meta["started_at"])
+    ended = parse_iso(meta["ended_at"])
+
+    calendar = meta.get("calendar")  # the capture app may have attached it already
+    source = "meta"
+    if not calendar:
+        source = "scribe-cal"
+        calendar = _lookup_calendar(cfg, started, ended)
+
+    atomic_write_json(job.work / "calendar.json", {"calendar": calendar})
+    return {"source": source, "matched": bool(calendar and calendar.get("event_id"))}
+
+
+# An event must cover this share of the shorter span, event or recording, to
+# count as a match (D-27). On the measured jobs, the lowest coverages (0.07 to
+# 0.08) were wrong matches, and the lowest coverage that a transcript confirms is 0.36.
+MIN_MATCH_COVERAGE = 0.25
+
+
+def _lookup_calendar(cfg: Config, started, ended) -> dict | None:
+    from datetime import timedelta
+
+    from .util import iso_utc
+
+    window_from = iso_utc(started - timedelta(seconds=cfg.calendar_slack_s))
+    window_to = iso_utc(ended + timedelta(seconds=cfg.calendar_slack_s))
+    try:
+        proc = run([cfg.tool_cal, "--from", window_from, "--to", window_to], timeout_s=60)
+    except ToolError as e:
+        log.warning("calendar lookup unavailable (%s); note will be untitled", e)
+        return None
+
+    try:
+        events = json.loads(proc.stdout).get("events", [])
+        scored = []
+        for event in events:
+            overlap = _overlap_s(parse_iso(event["start"]), parse_iso(event["end"]),
+                                 started, ended)
+            scored.append((overlap, event))
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
+        # An enhancer, never a blocker: a helper that prints something other
+        # than the documented JSON must not send the meeting to failed/.
+        log.warning("calendar helper output unusable (%r); note will be untitled", e)
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if not scored or scored[0][0] <= 0:
+        return None
+
+    top_overlap, top = scored[0]
+    if len(scored) > 1 and scored[1][0] >= 0.8 * top_overlap:
+        # Two events cover this meeting almost equally — do not guess silently.
+        return {"candidates": [event for overlap, event in scored if overlap > 0]}
+    event_span = (parse_iso(top["end"]) - parse_iso(top["start"])).total_seconds()
+    shorter_span = min(event_span, (ended - started).total_seconds())
+    if top_overlap < MIN_MATCH_COVERAGE * shorter_span:
+        # The event touches only one edge of the recording. A meeting that overruns
+        # into the next slot does this, and the true event can overlap even less.
+        # Timing cannot decide, so list every event in the lookup window.
+        return {"candidates": [event for _, event in scored]}
+    return {
+        "event_id": top["event_id"],
+        "title": top["title"],
+        "organiser": top.get("organiser"),
+        "attendees": top.get("attendees", []),
+    }
+
+
+def _overlap_s(a_start, a_end, b_start, b_end) -> float:
+    latest_start = max(a_start, b_start)
+    earliest_end = min(a_end, b_end)
+    return max(0.0, (earliest_end - latest_start).total_seconds())
+
+
+# --- 6. render ---------------------------------------------------------------
+
+def render(cfg: Config, job: Job) -> dict:
+    from .render import render_note, render_transcript_json
+
+    meta = job.meta()
+    merged = read_json(job.work / "merged.json")["segments"]
+    calendar = read_json(job.work / "calendar.json")["calendar"]
+    transcribe_result = job.stage_result("transcribe") or {}
+    locale = transcribe_result.get("locale", "")
+    # A job whose transcribe stage completed under pre-D-21 code has no engine
+    # in its progress.json — exactly the resume window `check` exists for. Fall
+    # back to the transcripts themselves, never to what config says today.
+    engine = transcribe_result.get("engine") or _engine_from_transcripts(cfg, job, meta)
+    # The note must say the language that transcribe actually used.
+    meta = {**meta, "language": transcribe_result.get("language", meta["language"])}
+
+    # The pin is only the configured default, so it is a guess (D-28).
+    language_uncertain = meta.get("language_source") == "default"
+
+    # speakers_detected reports MACHINE-INFERRED speakers only. Dual-track
+    # Me/Them labels are ground truth from the capture roles, not inference —
+    # reporting them here would imply diarization ran when it did not.
+    speakers_detected = None
+    if (job.work / "diarization.json").exists():
+        inferred = sorted({s["label"] for s in merged
+                           if (s.get("label") or "").startswith("S") and not s.get("loop")})
+        speakers_detected = len(inferred) or None
+
+    note_name, note_text = render_note(cfg, job, meta, merged, calendar,
+                                       speakers_detected=speakers_detected,
+                                       language_uncertain=language_uncertain)
+    (job.work / "note.md").write_text(note_text, encoding="utf-8")
+    atomic_write_json(job.work / "transcript.json",
+                      render_transcript_json(job, meta, merged, locale, engine))
+    return {"note_name": note_name}
+
+
+def _engine_from_transcripts(cfg: Config, job: Job, meta: dict) -> str:
+    """Provenance of last resort: what the per-track transcripts say made them."""
+    engines_used = set()
+    for track in meta["tracks"]:
+        path = job.work / f"transcript-{track['role']}.json"
+        if path.exists():
+            engines_used.add(read_json(path).get("engine", ""))
+    return " + ".join(sorted(e for e in engines_used if e)) or cfg.engine_name
+
+
+
+# --- 7. publish --------------------------------------------------------------
+
+def publish(cfg: Config, job: Job) -> dict:
+    """Note into the vault, atomically — a sync tool can watch this directory and
+    must never see a partial file. Never overwrite an existing note.
+
+    Idempotent across the crash window between writing the note and recording
+    the stage: an existing note carrying this job_id is adopted, not duplicated.
+    """
+    year = job.id[:4]  # must match the archive path year (see render.py)
+    note_name = (job.stage_result("render") or {})["note_name"]
+    note_text = (job.work / "note.md").read_text(encoding="utf-8")
+
+    target_dir = cfg.vault / cfg.vault_transcripts_subdir / year
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    target = target_dir / note_name
+    stem, suffix = target.stem, target.suffix
+    counter = 2
+    while target.exists():
+        if f"job_id: {job.id}" in target.read_text(encoding="utf-8"):
+            log.info("%s: note already published as %s", job.id, target)
+            return {"vault_path": target.relative_to(cfg.vault).as_posix()}
+        target = target_dir / f"{stem}-{counter}{suffix}"
+        counter += 1
+
+    from .util import atomic_write_text
+    atomic_write_text(target, note_text)
+    log.info("%s: published %s", job.id, target)
+    return {"vault_path": target.relative_to(cfg.vault).as_posix()}
+
+
+# --- 8. archive --------------------------------------------------------------
+
+class ArchiveVerifyError(StageError):
+    """The archive copy did not verify. The source is retained (invariant #1)."""
+
+
+def archive(cfg: Config, job: Job) -> dict:
+    """Encode to Opus, write to the archive, verify on the destination, and
+    only then may the source ever be released (invariant #1 — the job folder is
+    not pruned from done/ until well after this).
+
+    Verification is two things, both fail-closed:
+    - checksum: the destination copy is byte-identical to the encode;
+    - duration: the destination mix.opus covers the longest source track. The
+      checksum alone would happily verify a truncated encode.
+    """
+    meta = job.meta()
+    year = job.id[:4]
+    dest_dir = cfg.archive / year / job.id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    source_duration = max(
+        ffprobe_duration_s(cfg.tool_ffprobe, job.path / t["file"]) for t in meta["tracks"]
+    )
+
+    mix = job.work / "mix.opus"
+    if not mix.exists():
+        _encode_mix(cfg, job, meta, mix, source_duration)
+
+    checksums = {}
+    for source in (mix, job.work / "transcript.json", job.meta_path):
+        checksums[source.name] = _copy_verified(source, dest_dir / source.name)
+
+    _verify_mix_duration(cfg, dest_dir / "mix.opus", source_duration)
+
+    return {"dest": str(dest_dir), "sha256": checksums, "duration_s": source_duration}
+
+
+def _encode_mix(cfg: Config, job: Job, meta: dict, out: Path, duration_s: float) -> None:
+    """Dual-track -> stereo (mic left, sys right) so the sides stay separable.
+    Single-track -> mono. Opus at the configured bitrate (D-14).
+
+    apad + explicit -t: ffmpeg's join filter ends at the SHORTEST input, and
+    real capture tracks never have exactly equal lengths — without padding the
+    archive would be silently truncated to the shorter track.
+    """
+    tracks = {t["role"]: job.path / t["file"] for t in meta["tracks"]}
+    tmp = out.with_name(".mix.opus.tmp")
+    if "mic" in tracks and "sys" in tracks:
+        cmd = [
+            cfg.tool_ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(tracks["mic"]), "-i", str(tracks["sys"]),
+            "-filter_complex",
+            "[0:a]aformat=channel_layouts=mono,apad[l];"
+            "[1:a]aformat=channel_layouts=mono,apad[r];"
+            "[l][r]join=inputs=2:channel_layout=stereo[a]",
+            "-map", "[a]", "-t", f"{duration_s:.3f}",
+            "-c:a", "libopus", "-b:a", cfg.opus_bitrate,
+            "-f", "opus", str(tmp),
+        ]
+    else:
+        only = next(iter(tracks.values()))
+        cmd = [
+            cfg.tool_ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(only),
+            "-ac", "1", "-c:a", "libopus", "-b:a", cfg.opus_bitrate,
+            "-f", "opus", str(tmp),
+        ]
+    run(cmd, timeout_s=3600)
+    rename_with_retry(tmp, out, replace=True)
+
+
+def _verify_mix_duration(cfg: Config, dest_mix: Path, source_duration: float,
+                         tolerance_s: float = 2.0) -> None:
+    """The destination audio must cover the longest source track."""
+    dest_duration = ffprobe_duration_s(cfg.tool_ffprobe, dest_mix)
+    if dest_duration < source_duration - tolerance_s:
+        dest_mix.unlink(missing_ok=True)
+        raise ArchiveVerifyError(
+            f"archived mix.opus is {dest_duration:.1f}s but the longest source track "
+            f"is {source_duration:.1f}s — truncated encode; sources retained"
+        )
+
+
+def _copy_verified(source: Path, dest: Path) -> str:
+    """Copy + fsync + re-read checksum on the destination + atomic rename.
+    Fails closed: on mismatch the temp copy is removed and the source kept."""
+    import os
+
+    source_hash = sha256_file(source)
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    with open(source, "rb") as src, open(tmp, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+    dest_hash = sha256_file(tmp)
+    if dest_hash != source_hash:
+        tmp.unlink(missing_ok=True)
+        raise ArchiveVerifyError(
+            f"archive copy of {source.name} failed verification "
+            f"(source {source_hash[:12]}…, destination {dest_hash[:12]}…); source retained"
+        )
+    # os.replace, not os.rename: on Windows os.rename fails when `dest`
+    # exists, which it does when a crash came between this rename and the
+    # stage completion record.
+    rename_with_retry(tmp, dest, replace=True)
+    return dest_hash
+
+
+PIPELINE = [
+    ("validate", validate),
+    ("probe", probe),
+    ("transcribe", transcribe),
+    ("check", check),
+    ("diarize", diarize),
+    ("echo", suppress_echo),
+    ("merge", merge),
+    ("enrich", enrich),
+    ("render", render),
+    ("publish", publish),
+    ("archive", archive),
+]

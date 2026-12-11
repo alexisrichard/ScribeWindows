@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Windows app: WASAPI capture, notification-area icon, recording indicator. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>ScribeCapture</AssemblyName>
+    <RootNamespace>Scribe.Capture</RootNamespace>
+    <!-- Lets the project build on macOS and Linux. It runs only on Windows. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- Process loopback needs Windows build 20348 or later. AudioActivation checks it at run
+         time: an older build records the microphone only, it does not refuse to start. -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>0.1.0</Version>
+    <!-- Classic COM interop ([ComImport]) needs the full framework: no trimming. -->
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Scribe.Core/Scribe.Core.csproj" />
+  </ItemGroup>
+</Project>
