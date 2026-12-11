@@ -17,29 +17,35 @@ to change how future treatments behave, and add a line to the change log at the 
 - **Meets:** {{COUNTERPARTS}}
 - **What to keep from a meeting:** {{FOCUS}}
 - **Language of the notes:** {{NOTE_LANGUAGE}}
+- **Accounts:** {{ACCOUNTS}}. When it is `off`, ignore every rule about `Accounts/`.
 
 ## The raw transcript
 
-Scribe writes one file per meeting: `_scribe/transcripts/<year>/<date>-<time>-untitled.md`.
+Scribe writes one file per meeting into `_scribe/transcripts/<year>/`. Its name is
+`<date>-<time>-untitled.md`, or `<date>-<title>.md` when a calendar gives a title. When the name
+exists, Scribe adds `-2`, `-3`, and so on.
 
 - Its frontmatter gives `date`, `time`, `duration_min`, `language`, `source`, `job_id`, `audio`
-  and `audio_expires`.
+  and `audio_expires`. It also has `type: meeting` and the tag `meeting`: these mark a RAW
+  transcript, not a treated note.
 - `language_uncertain: true` means that nobody chose the language. If the text looks
   translated, tell the owner: the transcript is wrong, and a correction of the note cannot fix
   it.
-- Each line is `[hh:mm:ss] **Label:** text`.
+- Each line is `[hh:mm:ss] **Label:** text`, or `[hh:mm:ss] text` when no label is known.
   - **Teams meetings** have two labels. `Me` is the owner's microphone. `Them` is all the
     remote people together, on one label.
   - **In-person meetings** have `S1`, `S2`, and so on. Each label is a group of similar voices,
     found by a machine. It is a clue, not a fact: two people can share a label, and one person
-    can have two labels.
+    can have two labels. When the speaker detection is off or fails, the lines have no label.
 
 ## Principles
 
 1. **Never modify the raw transcript.** It is the faithful record. A correction goes into the
    treated note only.
-2. **Organize by topic, not by time.** The meeting note is the record of the meeting. Its facts
-   also go to the notes of the people, projects and registers that they concern, with a link.
+2. **Organize by topic, not by time.** The meeting note is the record of the meeting. A fact
+   that concerns a person, a project or a register goes to that note too, with a link to the
+   meeting note. For a register, write the fact in full in the register, and give only a short
+   form with a link in the other notes.
 3. **Keep attribution light.** The substance matters more than the speaker. Name a speaker when
    it is clear, or when it changes the meaning: a decision, an order, a commitment. Set
    `attribution_confidence` in the meeting note. Never present a guess as a fact.
@@ -52,28 +58,27 @@ Scribe writes one file per meeting: `_scribe/transcripts/<year>/<date>-<time>-un
 
 ## Backlog
 
-A raw transcript without a meeting note is in the backlog. A meeting note names its transcript
-in `source_transcript:`. "Treat my new transcripts" means: treat each backlog transcript, the
-oldest first.
+A raw transcript is in the backlog when no meeting note has its `job_id`. A meeting note gives
+the `job_id` of each transcript that it uses: one meeting can have two recordings. "Treat my new
+transcripts" means: treat each backlog transcript, the oldest first.
 
 A transcript with no substance (a test, a short false start) still gets a meeting note, with
 `skipped: true` and the reason in one line. This keeps the backlog correct.
 
 ## Steps
 
-1. Read the raw transcript, [[Glossary]], each note in `Context/`, and the list of `People/`,
-   `Projects/`<!-- ACCOUNTS:BEGIN --> and `Accounts/`<!-- ACCOUNTS:END -->. Open the notes that the
-   meeting concerns.
+1. Read the raw transcript, [[Glossary]], each note in `Context/`, and the lists of `People/`,
+   `Projects/` and `Accounts/`. Open the notes that the meeting concerns.
 2. Identify the participants with the `People/` notes and the content. Create a People note for
    each new person who matters (template below). Add new facts to existing People notes. Do not
    rewrite them.
 3. Write the meeting note in `Meetings/<year>/`, named
    `YYYY-MM-DD <person or topic> - <short description>.md` (template below).
 4. Add the new facts to the `Projects/` notes that the meeting concerns, under a dated heading,
-   with a link to the meeting note.<!-- ACCOUNTS:BEGIN --> Do the same for the `Accounts/` note of
-   each client that the meeting gives a fact about.<!-- ACCOUNTS:END -->
-5. Go through the table in **Registers**, row by row. Update each register that the meeting
-   feeds. Write a fact in full in one place, and link to it from the other places.
+   with a link to the meeting note. Do the same for the `Accounts/` note of each client that the
+   meeting gives a fact about.
+5. Examine the table in **Registers**, row by row. Update each register that the meeting
+   feeds.
 6. Write the list of updated registers in the `context_updated:` field of the meeting note, or
    `[]`. This makes a missed update visible.
 7. Report to the owner in a short summary:
@@ -107,7 +112,6 @@ and its facts form a list. **Retire** a register that nobody uses: move it to
 `Context/Archive/`, and write at its top why and where its content went. Create or retire a
 register only with the owner's agreement, and change this table at the same time.
 
-<!-- ACCOUNTS:BEGIN -->
 ## Accounts
 
 `Accounts/` holds one note per client, named `<Client> account.md`. It holds the client as a
@@ -119,15 +123,14 @@ and a dated log.
   Account note links to it.
 - Each client contact has a People note that links to the Account note.
 - Create an Account note when a client is in two or more meetings, or has an open thread.
-<!-- ACCOUNTS:END -->
 
 ## Tags
 
 Use only the tags below. To add a tag, add it here first, with its meaning. Do not create a
 synonym of a tag that exists.
 
-**Structural, one per note, the same as its folder:** `meeting`, `person`, `project`,
-`context`<!-- ACCOUNTS:BEGIN -->, `account`<!-- ACCOUNTS:END -->.
+**Structural, one per note, the same as its folder:** `meeting-note`, `person`, `project`,
+`context`, `account`. (The raw transcripts use `meeting`. Do not use it on a treated note.)
 
 **Themes, one to five per note:**
 
@@ -149,9 +152,11 @@ attendees:
 attribution_confidence: high | medium | low
 projects:
   - "[[Project]]"
-source_transcript: "[[<raw transcript file name, without .md>]]"
-job_id: <job_id of the raw transcript>
-tags: [meeting, ...]
+source_transcript:
+  - "[[<raw transcript file name, without .md>]]"
+job_id:
+  - <job_id of the raw transcript>
+tags: [meeting-note, ...]
 context_updated: ["[[Register]]", ...]   # or []
 ---
 
@@ -212,7 +217,6 @@ One paragraph: what it is.
 - facts, changes, quotes
 ```
 
-<!-- ACCOUNTS:BEGIN -->
 ## Account note template
 
 ```markdown
@@ -239,7 +243,6 @@ Offers, engagements, bids won or lost, with sources.
 ### YYYY-MM-DD - from [[meeting note]]
 - facts, changes, quotes
 ```
-<!-- ACCOUNTS:END -->
 
 ## Change log
 

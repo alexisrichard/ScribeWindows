@@ -23,7 +23,7 @@ Use:
 Tell the participants that you record. Ask for their consent first.
 
 The folder vault-kit holds starter files for organized notes, written by an AI assistant.
-See docs/AGENT-SETUP.md in the repository, phase 4.
+See phase 4 of https://github.com/alexisrichard/ScribeWindows/blob/main/docs/AGENT-SETUP.md
 
 Test before the first real meeting:
 

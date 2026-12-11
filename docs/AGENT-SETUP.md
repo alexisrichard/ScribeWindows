@@ -10,17 +10,46 @@ configure the note treatment in their vault. The user does not need to read this
 - Before each command, say in one sentence what it does.
 - Ask before a download, an install, and each write into a vault that already exists.
 - Never modify or delete a file under `_scribe/transcripts/` of a vault.
-- Never delete a file of the user. In an existing vault, add files. If a file exists, ask.
-- Do not record anybody. The self-tests in phase 3 record the user only, with their agreement.
+- Never overwrite or delete a file of the user.
+- Do not record anybody. The tests in phase 3 record the user only, with their agreement.
 - If you cannot run commands (for example, a chat assistant in a browser), give each command
   to the user, and ask for the output.
 
 ### Shell
 
-The commands in this guide are PowerShell. Claude Code on Windows runs commands in Git Bash.
-From Git Bash, run a PowerShell command as
-`powershell.exe -NoProfile -Command "<command>"`, or write it to a `.ps1` file and run
-`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <file>`.
+All commands in this guide are Windows PowerShell. Windows blocks scripts by default, so run
+each block of several lines as a `.ps1` file with `-ExecutionPolicy Bypass`.
+
+**Codex, or any PowerShell shell.** Run a one-line command as it is. For a block, write it to a
+file with a single-quoted here-string, then run the file:
+
+```powershell
+Set-Content -Encoding UTF8 -Path "$env:USERPROFILE\Downloads\scribe-step.ps1" -Value @'
+<the block>
+'@
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\scribe-step.ps1"
+```
+
+**Claude Code on Windows runs Git Bash.** Bash replaces `$name` before PowerShell sees it.
+
+- A one-line command: put it in single quotes, and use only double quotes inside it.
+
+  ```bash
+  powershell.exe -NoProfile -Command 'Get-Date -Format "yyyy-MM-dd"'
+  ```
+
+- A block: write it with a quoted heredoc (the quotes around `EOF` stop the expansion), then
+  run the file.
+
+  ```bash
+  cat > ~/Downloads/scribe-step.ps1 <<'EOF'
+  <the block>
+  EOF
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w ~/Downloads/scribe-step.ps1)"
+  ```
+
+Each command runs in a new process: a variable of one command does not exist in the next.
+Delete `scribe-step.ps1` at the end.
 
 ## What Scribe is, and what it is not
 
@@ -28,15 +57,23 @@ Scribe has two layers. Tell the user about both before phase 2.
 
 1. **Scribe, the program.** It records a meeting, transcribes it on the PC with whisper.cpp,
    and writes ONE raw transcript per meeting into `<vault>/_scribe/transcripts/<year>/`. It uses
-   no AI service. After the install, no audio and no text leave the PC.
+   no AI service. After the install, Scribe sends no audio and no text out of the PC.
 2. **The treatment, optional.** An AI assistant (you, in a later session) reads the raw
    transcripts. It writes organized notes: a note per meeting with decisions and actions, and
    notes for people, projects and registers. The assistant follows `_scribe/treatment.md` in
-   the vault. **With the treatment, the text of each meeting goes to the provider of the
-   assistant.** The user must check that their employer allows this.
+   the vault.
 
-Also tell the user: in many countries, a recording without the consent of the participants is
-illegal. Scribe shows a red REC box during each recording.
+Tell the user what leaves the PC, and who must agree:
+
+- **With the treatment, the text of each meeting goes to the provider of the assistant.** It
+  includes what the other participants said. The user must check that their employer allows
+  it, and must tell the participants, as for the recording.
+- **During this install,** the logs, the test reports and the transcript of the test job go to
+  your provider when you read them.
+- **A vault in a sync folder** (OneDrive, Dropbox, Google Drive) sends each transcript to that
+  service. Scribe does not do this, but the sync does.
+- In many countries, a recording without the consent of the participants is illegal. Scribe
+  shows a red REC box during each recording.
 
 ## Phase 1: check the PC
 
@@ -55,7 +92,7 @@ nvidia-smi --query-gpu=name --format=csv,noheader
 | Build below 20348 | Continue, but tell the user: Scribe records the microphone only, not the meeting app. |
 | Memory below 8 GB | Continue, but tell the user: the transcription is slow. |
 | Free disk below 3 GB | Stop. The install needs about 3 GB. |
-| `nvidia-smi` gives a GPU name | Propose the CUDA build in phase 2. |
+| `nvidia-smi` gives a GPU name | Ask question 3 in phase 2. |
 
 ## Phase 2: install questions
 
@@ -63,19 +100,19 @@ Ask these questions one at a time. Record each answer.
 
 | # | Question | Default | Effect |
 |---|---|---|---|
-| 1 | Where do the notes go? An existing Obsidian vault, or a new folder? | A new folder, `%USERPROFILE%\Documents\Obsidian\Scribe` | `-Vault` |
-| 2 | What is the language of most of your meetings, French or English? | French | `-Language fr` or `-Language en` |
+| 1 | Where do the notes go? An existing Obsidian vault, or a new folder? | A new folder: `Documents\Obsidian\Scribe` in the user's profile | `-Vault` |
+| 2 | Are most of your meetings in French or in English? (Scribe supports these two only.) | French | `-Language fr` or `-Language en` |
 | 3 | (Only with an NVIDIA GPU.) Use the GPU? It is faster, and the download is 740 MB larger. | Yes | `-Cuda` |
 | 4 | In an in-person meeting, how many people usually speak? | 2 | `[diarize].num_speakers` |
 | 5 | How many days do you keep the audio? The text stays. | 90 | `[retention].audio_days` |
-| 6 | Where does the audio archive go? A second disk is better. | `%USERPROFILE%\Scribe\archive` | `[paths].archive` |
+| 6 | Where does the audio archive go? A second disk is better. | `~/Scribe/archive` | `[paths].archive` |
 
 Notes for the answers:
 
-- **Vault.** Scribe writes only into `_scribe/` of the vault. Obsidian is not necessary: the vault
-  is a folder of markdown files. A vault in a sync folder (OneDrive, Dropbox) is good, because it
-  holds text only. Do not put `[paths].archive` or `[paths].jobs_root` in a sync folder: they
-  hold audio.
+- **Vault.** Give the full path, for example `C:\Users\<name>\Documents\Obsidian\Scribe`. Scribe
+  writes only into `_scribe/` of the vault. Obsidian is not necessary: the vault is a folder of
+  markdown files. Before you accept a vault in a sync folder, repeat the sync point above. Never
+  put `[paths].archive` or `[paths].jobs_root` in a sync folder: they hold audio.
 - **Language.** The user can change it for each meeting in the menu ("Language"). Scribe does
   not detect the language. A wrong language gives a wrong transcript, often a translation.
 - **Speakers.** `num_speakers` is an exact count of voice groups. Never set it above the real
@@ -83,43 +120,51 @@ Notes for the answers:
 
 ## Phase 3: install and test
 
-### Download the latest release
+### Download and install
+
+Run this block as one script (see [Shell](#shell)). Replace the three values on the first lines.
+It downloads the latest release, checks its SHA-256, and runs the installer.
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # Windows PowerShell 5.1
+$Vault = 'C:\Users\<name>\Documents\Obsidian\Scribe'   # answer 1, a full path
+$Language = 'fr'                                       # answer 2: fr or en
+$Cuda = $false                                         # answer 3: $true or $false
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $rel = Invoke-RestMethod https://api.github.com/repos/alexisrichard/ScribeWindows/releases/latest
+if ([version]($rel.tag_name.TrimStart('v')) -lt [version]'0.2.0') { throw "release $($rel.tag_name) is older than this guide: stop" }
 $asset = $rel.assets | Where-Object { $_.name -like 'ScribeWindows-*.zip' } | Select-Object -First 1
+if (-not $asset.digest) { throw 'the release gives no SHA-256: stop' }
 $dir = Join-Path $env:USERPROFILE "Downloads\ScribeWindows-$($rel.tag_name)"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $zip = Join-Path $dir $asset.name
-curl.exe -fL -o $zip $asset.browser_download_url
-$expected = $asset.digest -replace '^sha256:', ''
-if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'checksum mismatch: do not install' }
+curl.exe -fL --silent --show-error -o $zip $asset.browser_download_url
+if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne ($asset.digest -replace '^sha256:', '')) { throw 'checksum mismatch: do not install' }
 Expand-Archive $zip -DestinationPath $dir -Force
-$dir
+Write-Host "package folder: $dir"
+$installArgs = @{ Vault = $Vault; Language = $Language; Unattended = $true }
+if ($Cuda) { $installArgs.Cuda = $true }
+& (Join-Path $dir 'install.ps1') @installArgs
 ```
 
-### Run the installer
+The installer downloads about 1.7 GB, so it can take 10 to 30 minutes. If your tool stops a
+command after a time limit, run the script as a background task. Or ask the user to run it in a
+PowerShell window and to tell you the result.
 
-Always give `-Vault`. Without it, the installer waits for an answer on the keyboard.
+The install succeeds when the script ends with exit code 0, and a line starts with
+`Scribe is installed`. Each download has a pinned SHA-256: a checksum error stops the install.
+Do not work around it. Remember the package folder: phase 4 uses it.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1" -Vault "<answer 1>" -Language fr
-```
-
-Add `-Cuda` if the user said yes to question 3. The installer downloads about 1.7 GB, so it
-can take 10 to 30 minutes. If your tool stops a command after a time limit, run it as a
-background task. Or ask the user to run it in a PowerShell window and to tell you the last line.
-The last line is `Scribe is installed` when the install succeeds. Each download has a pinned
-SHA-256: a checksum error stops the install. Do not work around it.
-
-The installer writes `%USERPROFILE%\.config\scribe\config.toml`. A second run keeps this file.
-`-Vault` and `-Language` apply only when the installer creates it.
+The installer writes `config.toml` in `.config\scribe\` of the user's profile. A second run keeps
+this file: `-Vault` and `-Language` apply only when the installer creates it.
 
 ### Apply the other answers
 
-Edit `%USERPROFILE%\.config\scribe\config.toml` for answers 4 to 6. Keep the forward slashes in
-paths. Then restart the app: menu "Quit Scribe", then Start menu "Scribe". Check the pipeline:
+Edit `$env:USERPROFILE\.config\scribe\config.toml` for answers 4 to 6. Use forward slashes in
+paths, or `~` for the user's profile. Then restart the app: menu "Quit Scribe", then Start menu
+"Scribe". Check the pipeline:
 
 ```powershell
 & "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe" status
@@ -127,49 +172,51 @@ paths. Then restart the app: menu "Quit Scribe", then Start menu "Scribe". Check
 
 ### Test the capture
 
-Ask the user for each test. The user speaks during the test.
+Ask the user before each test. The user speaks during the test. At the end, a window shows the
+report: tell the user to read it and to click OK. The command waits until then.
 
 ```powershell
-& "$env:LOCALAPPDATA\Scribe\app\ScribeCapture.exe" --self-test in-person 10
+(Start-Process "$env:LOCALAPPDATA\Scribe\app\ScribeCapture.exe" -ArgumentList '--self-test','in-person','10' -Wait -PassThru).ExitCode
 ```
 
-For a Teams user: start a Teams test call (Teams settings, "Devices", "Make a test call"), then:
+For a Teams user, start a Teams test call first (Teams settings, "Devices", "Make a test call").
+Then run the same command with `'teams','20'` in place of `'in-person','10'`.
+
+Exit code 0 is a pass. Read the newest report:
 
 ```powershell
-& "$env:LOCALAPPDATA\Scribe\app\ScribeCapture.exe" --self-test teams 20
+Get-ChildItem "$env:USERPROFILE\.local\state\scribe\self-test" -Directory | Sort-Object Name | Select-Object -Last 1 | ForEach-Object { Get-Content (Join-Path $_.FullName 'report.txt') }
 ```
 
-Each test shows a report and writes `report.txt` under
-`%USERPROFILE%\.local\state\scribe\self-test\`. The last line is `RESULT PASS` or
-`RESULT FAIL`. Read the report with the user. A track that "is SILENT or nearly silent" gets no
-sound: the microphone is muted, or Windows refuses the microphone to desktop apps (Windows
+The last line is `RESULT PASS` or `RESULT FAIL`. A track that "is SILENT or nearly silent" gets
+no sound: the microphone is muted, or Windows refuses the microphone to desktop apps (Windows
 settings, "Privacy & security", "Microphone"). For the `sys` track, the Teams call must play
 sound during the test.
 
 ### Test a real job
 
 1. The user chooses "In person meeting" in the menu of the grey ring in the notification area.
-2. The user speaks for one minute. A job shorter than 30 s is ignored.
+2. The user speaks for one minute. Scribe ignores a job shorter than 30 s.
 3. The user chooses "Stop and save".
 4. Some minutes later, a note is in `<vault>\_scribe\transcripts\<year>\`.
 
-If no note comes, run `scribe.exe status`, and read
-`%USERPROFILE%\.local\state\scribe\worker.log` and the folder `%USERPROFILE%\Scribe\failed\`.
+If no note comes, run `& "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe" status`. Then read
+`$env:USERPROFILE\.local\state\scribe\worker.log` and the folder `$env:USERPROFILE\Scribe\failed\`.
 
 ## Phase 4: configure the treatment (optional)
 
-Ask the user if they want organized notes from you. Repeat the privacy point of "What Scribe
-is". If they say no, go to phase 5.
+Ask the user if they want organized notes from you. Repeat what leaves the PC (see
+[What Scribe is](#what-scribe-is-and-what-it-is-not)). If they say no, go to phase 5.
 
-The package has the starter files in `<package>\vault-kit\`:
+The package folder of phase 3 has the starter files in `vault-kit\`:
 
 ```
-vault-kit\AGENTS.md                 instructions for any assistant that opens the vault
-vault-kit\CLAUDE.md                 imports AGENTS.md for Claude Code
-vault-kit\_scribe\treatment.md      the treatment procedure, with {{PLACEHOLDERS}}
-vault-kit\Context\Glossary.md       terms, and the table of transcription fixes
-vault-kit\Context\Open questions.md
-vault-kit\Context\To-do.md
+AGENTS.md                   instructions for any assistant that opens the vault
+CLAUDE.md                   imports AGENTS.md for Claude Code
+_scribe\treatment.md        the treatment procedure, with {{PLACEHOLDERS}}
+Context\Glossary.md         terms, and the table of transcription fixes
+Context\Open questions.md
+Context\To-do.md
 ```
 
 ### Interview
@@ -188,25 +235,38 @@ tags (8 to 15), and whether to use `Accounts/`. Show it as a short list. Let the
 
 ### Install the kit
 
-1. Copy `vault-kit\` into the vault. Do not overwrite a file that exists: ask first.
-2. In `_scribe\treatment.md`, replace each `{{PLACEHOLDER}}` with the interview answers:
-   - `{{OWNER_NAME}}`, `{{ROLE}}`, `{{COUNTERPARTS}}`, `{{FOCUS}}`, `{{NOTE_LANGUAGE}}`,
-     `{{SETUP_DATE}}`;
-   - `{{CONTEXT_ROWS}}`: one table row for each extra register that the user chose;
-   - `{{THEME_TAGS}}`: one table row for each theme tag.
-3. If the user does not want `Accounts/`, delete the sections between
-   `<!-- ACCOUNTS:BEGIN -->` and `<!-- ACCOUNTS:END -->` in `treatment.md`. Otherwise, delete
-   only the two marker lines.
-4. Create one note in `Context\` for each extra register. Use the shape of the starter notes:
-   frontmatter with `type: context` and `updated:`, a title, one paragraph, then a table.
-5. Create the folders `Meetings\`, `People\`, `Projects\`, and `Accounts\` if chosen. If the vault
-   already uses one of these names for another purpose, choose another name with the user. Then
-   change the name everywhere in `treatment.md`.
-6. Check that no placeholder stays:
+1. Copy the files. This block copies the CONTENT of `vault-kit\` into the vault, and never
+   overwrites a file. It lists each file that it skips.
 
    ```powershell
-   Get-ChildItem "<vault>" -Recurse -Filter *.md | Select-String -Pattern '\{\{' | Select-Object Path, LineNumber
+   $kit = (Resolve-Path '<package folder>\vault-kit').Path.TrimEnd('\')
+   $Vault = '<vault>'
+   Get-ChildItem $kit -Recurse -File | ForEach-Object {
+       $target = Join-Path $Vault $_.FullName.Substring($kit.Length).TrimStart('\')
+       if (Test-Path -LiteralPath $target) { Write-Host "SKIPPED (exists): $target" }
+       else {
+           New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+           Copy-Item -LiteralPath $_.FullName -Destination $target
+           Write-Host "copied: $target"
+       }
+   }
    ```
+
+2. For each skipped file, ask the user. If the vault already has an `AGENTS.md` or a
+   `CLAUDE.md`, add the content of the kit file to it as a new section, with the user's
+   agreement. The assistant of the vault must find the link to `_scribe/treatment.md`.
+3. Replace each placeholder in the files that you copied, and only in them:
+   - In all copied files: `{{SETUP_DATE}}` (today, `YYYY-MM-DD`).
+   - In `_scribe\treatment.md`: `{{OWNER_NAME}}`, `{{ROLE}}`, `{{COUNTERPARTS}}`, `{{FOCUS}}`,
+     `{{NOTE_LANGUAGE}}`, `{{ACCOUNTS}}` (`on` or `off`), `{{CONTEXT_ROWS}}` (one table row for
+     each extra register), and `{{THEME_TAGS}}` (one table row for each theme tag).
+4. Create one note in `Context\` for each extra register. Use the shape of the starter notes:
+   frontmatter with `type: context` and `updated:`, a title, one paragraph, then a table.
+5. Create the folders `Meetings\`, `People\`, `Projects\`, and `Accounts\` if it is on. If the
+   vault already uses one of these names for another purpose, choose another name with the user.
+   Then change the name everywhere in the copied `AGENTS.md` and `_scribe\treatment.md`.
+6. Check that no placeholder stays in the copied files. Do not change any other file of the
+   vault: Obsidian templates use `{{` too.
 
 ### Demonstrate it
 
@@ -223,7 +283,7 @@ Show the meeting note. Ask what to change, and write each change into `treatment
   folder, and say "Treat my new transcripts". The assistant reads `AGENTS.md` and follows
   `_scribe/treatment.md`.
 - **Change the treatment:** ask the assistant to change `_scribe/treatment.md`.
-- **Update Scribe:** do phase 3 again with the new release. The installer keeps the config.
+- **Update Scribe:** do phase 3 again. The installer keeps the config.
 - **Uninstall:** run `install.ps1 -Uninstall` from the package folder. It keeps the
   recordings, the transcripts, the config and the vault.
 
@@ -234,13 +294,13 @@ the three base registers: Glossary, Open questions, To-do.
 
 | Role | Extra registers | Accounts | Example theme tags |
 |---|---|---|---|
-| Sales, account manager | Pipeline (deals: stage, amount, next step), Offers (what you sell) | Yes | `sales`, `offer`, `pricing`, `competition`, `contract`, `renewal` |
-| Consultant, freelancer | Engagements (client, scope, dates), Deliverables | Yes | `scoping`, `delivery`, `risk`, `billing`, `method` |
-| Manager, team lead | Org map (roles, reporting lines), Decision log, One-to-one topics | No | `team`, `hiring`, `performance`, `budget`, `priorities`, `process` |
-| Project or product manager | Decision log, Risk register, Roadmap | No | `scope`, `planning`, `risk`, `release`, `dependency`, `feedback` |
-| Recruiter | Candidates (stage, role, next step), Open roles | No | `sourcing`, `interview`, `offer`, `onboarding`, `market` |
+| Sales, account manager | Pipeline (deals: stage, amount, next step), Offers (what you sell) | On | `sales`, `offer`, `pricing`, `competition`, `contract`, `renewal` |
+| Consultant, freelancer | Engagements (client, scope, dates), Deliverables | On | `scoping`, `delivery`, `risk`, `billing`, `method` |
+| Manager, team lead | Org map (roles, reporting lines), Decision log, One-to-one topics | Off | `team`, `hiring`, `performance`, `budget`, `priorities`, `process` |
+| Project or product manager | Decision log, Risk register, Roadmap | Off | `scope`, `planning`, `risk`, `release`, `dependency`, `feedback` |
+| Recruiter | Candidates (stage, role, next step), Open roles | Off | `sourcing`, `interview`, `offer`, `onboarding`, `market` |
 | Founder, executive | Org map, Numbers (figures and their rules), Decision log, Power map (who decides) | Optional | `strategy`, `finance`, `org`, `fundraising`, `partners`, `hiring` |
-| Engineer, IT | Systems inventory (owner, scope, status), Decision log | No | `architecture`, `incident`, `security`, `infra`, `tooling` |
+| Engineer, IT | Systems inventory (owner, scope, status), Decision log | Off | `architecture`, `incident`, `security`, `infra`, `tooling` |
 
 A register is one note in `Context\` that many meetings feed: a table or a list, not a story.
 `treatment.md` gives the rules to create a new register later.

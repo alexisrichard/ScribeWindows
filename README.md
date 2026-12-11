@@ -27,7 +27,7 @@ Then, if you want it, it configures organized notes for your job.
    the text of each meeting goes to the provider of the assistant.** Check that your employer
    allows it.
 
-> **Status: v0.1, not yet tested on a real PC.** The code builds and its tests pass on Windows
+> **Status: v0.2, not yet tested on a real PC.** The code builds and its tests pass on Windows
 > CI, and CI transcribes a synthetic voice end to end. The audio capture of a real call is not
 > verified yet: see [docs/CAPTURE.md](docs/CAPTURE.md), section "Known-unverified claims".
 
