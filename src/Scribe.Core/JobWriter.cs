@@ -58,7 +58,7 @@ public static class JobWriter
         if (tracks.Count == 1 && tracks[0].Role == Roles.Mic)
         {
             var single = Path.Combine(staging, TrackFiles.Single);
-            File.Move(tracks[0].Path, single);
+            FileOps.Retry(() => File.Move(tracks[0].Path, single), Thread.Sleep);
             tracks[0] = tracks[0] with { Path = single, Role = Roles.Single };
         }
 
@@ -119,37 +119,96 @@ public static class JobWriter
     /// </summary>
     public const string DiscardedMarker = ".scribe-capture-discarded";
 
-    /// <summary>
-    /// Panic path: no job, no residue. Returns true only if the folder is really gone, so that
-    /// the app never says "nothing was saved" while audio remains.
-    /// The tombstone goes in FIRST. Creating a new file works even while another file of the
-    /// folder is open, where a rename of the folder does not. Whatever stays after a partial
-    /// delete is deleted by the next recovery pass, and never recovered into a job.
-    /// </summary>
-    public static bool Discard(string staging) => Discard(staging, path => FileOps.TryDeleteDirectory(path));
+    public enum DiscardResult { Deleted, Pending, Failed, AlreadyClaimed }
 
-    internal static bool Discard(string staging, Func<string, bool> tryDelete)
+    // Keep an independent request outside the folder. A partial recursive delete
+    // can remove a marker inside it before it encounters a file that is in use.
+    private static string Request(string staging) =>
+        Path.Combine(Path.GetDirectoryName(staging)!, ".discard-" + Path.GetFileName(staging));
+
+    public static bool DiscardRequested(string staging) =>
+        File.Exists(Request(staging)) || File.Exists(Path.Combine(staging, DiscardedMarker));
+
+    private static void Mark(string path)
     {
-        if (!System.IO.Directory.Exists(staging)) return true;
-        try
-        {
-            File.WriteAllBytes(Path.Combine(staging, DiscardedMarker), []);
-        }
+        try { File.WriteAllBytes(path, []); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"cannot write the discard tombstone of {staging}: {ex.Message}");
+            Log.Warn($"cannot save discard request: {ex.GetType().Name}");
         }
-        try
-        {
-            File.Delete(Path.Combine(staging, OwnerMarker));
-        }
+    }
+
+    private static bool ConfirmAbsent(string path)
+    {
+        try { File.GetAttributes(path); }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException) { return true; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"cannot delete the owner marker of {staging}: {ex.Message}");
+            Log.Warn($"cannot confirm deletion: {ex.GetType().Name}");
         }
-        if (tryDelete(staging)) return true;
-        if (!File.Exists(Path.Combine(staging, DiscardedMarker)) && File.Exists(Path.Combine(staging, OwnerMarker)))
-            Log.Error($"{staging} has no tombstone and keeps its owner marker: recovery can turn it into a job");
         return false;
+    }
+
+    public static bool Discard(string staging) => DeleteCapture(staging) == DiscardResult.Deleted;
+
+    internal static bool Discard(string staging, Func<string, bool> tryDelete) =>
+        DeleteCapture(staging, tryDelete) == DiscardResult.Deleted;
+
+    /// <summary>Persist cancellation before waiting for a device to release its files.</summary>
+    public static void RequestDiscard(string staging)
+    {
+        Mark(Request(staging));
+        Mark(Path.Combine(staging, DiscardedMarker));
+    }
+
+    public static DiscardResult DeleteCapture(string staging, Func<string, bool>? tryDelete = null)
+    {
+        if (ConfirmAbsent(staging)) return DiscardResult.Deleted;
+        RequestDiscard(staging);
+        try { File.Delete(Path.Combine(staging, OwnerMarker)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"cannot delete the owner marker: {ex.GetType().Name}");
+        }
+        if ((tryDelete?.Invoke(staging) ?? FileOps.TryDeleteDirectory(staging)) && ConfirmAbsent(staging))
+        {
+            try { File.Delete(Request(staging)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warn($"cannot remove discard request: {ex.GetType().Name}");
+            }
+            return DiscardResult.Deleted;
+        }
+        return DiscardRequested(staging) ? DiscardResult.Pending : DiscardResult.Failed;
+    }
+
+    // The recorder can stop while the confirmation dialog is open. Only a
+    // successful rename transfers ownership of a queued job back to the app.
+    public static DiscardResult Withdraw(ScribeConfig config, string jobId) =>
+        Withdraw(config, jobId, FileOps.MoveDirectory);
+
+    internal static DiscardResult Withdraw(ScribeConfig config, string jobId, Action<string, string> move)
+    {
+        var staging = Path.Combine(config.Tmp, jobId);
+        var inbox = Path.Combine(config.Inbox, jobId);
+        if (!Directory.Exists(staging))
+        {
+            if (Directory.Exists(inbox)) Mark(Request(staging));
+            try { move(inbox, staging); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warn($"cannot withdraw {jobId}: {ex.GetType().Name}");
+                if (Directory.Exists(inbox))
+                {
+                    Mark(Path.Combine(inbox, DiscardedMarker));
+                    if (Directory.Exists(inbox) && (DiscardRequested(staging) ||
+                        File.Exists(Path.Combine(inbox, DiscardedMarker)))) return DiscardResult.Pending;
+                }
+                var taken = new[] { "processing", "done", "failed" }
+                    .Any(state => Directory.Exists(Path.Combine(config.JobsRoot, state, jobId)));
+                return taken ? DiscardResult.AlreadyClaimed : DiscardResult.Failed;
+            }
+        }
+        return DeleteCapture(staging);
     }
 }

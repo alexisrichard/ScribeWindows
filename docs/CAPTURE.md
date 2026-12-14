@@ -78,6 +78,9 @@ false stall.
 
 At start and every 10 minutes while it does not record, the app examines the folders in `.tmp/`.
 
+- The app writes a separate request at `.tmp/.discard-<job-id>` before it deletes files.
+  The request survives a partial deletion. The worker skips marked jobs and checks again after it claims a job.
+  Recovery retries a queued discard if a file lock blocked the first move.
 - A folder with the tombstone `.scribe-capture-discarded` is a discard that a file in use stopped.
   Recovery deletes it, before any other check. It never becomes a job, even if its owner marker
   stayed.
@@ -104,7 +107,7 @@ At start and every 10 minutes while it does not record, the app examines the fol
 { "job_id": "<current job>", "recording": true, "updated_at": "<ISO 8601 UTC>" }
 ```
 
-Written at start and stop, refreshed every `heartbeat_s` (30 s) while recording, atomically.
+Written before the microphone starts and at stop, refreshed every `heartbeat_s` (30 s) while recording, atomically.
 The worker treats a file older than `recording_state_ttl_s` (300 s) as "not recording".
 
 ## User interface
@@ -124,15 +127,30 @@ The worker treats a file older than `recording_state_ttl_s` (300 s) as "not reco
 5. Sign-out or shutdown during a recording: the app saves the recording when the session really
    ends (`SessionEnded`). Another app can still cancel a shutdown at `SessionEnding`, and the
    meeting then goes on. If Windows ends the app before the job is complete, recovery finishes it.
-6. **Known limit:** a start blocks the menu for up to about 50 s when a device does not answer
-   (10 s to start each stream, 10 s to stop each one, then the microphone-only fallback). The REC
-   box shows only after the start.
+6. The red "REC Starting" box appears before the microphone opens. The menu offers
+   "Cancel and discard" while the device threads start. A cancellation writes the discard
+   request before cleanup and keeps the recording state active until startup has stopped.
+   If meeting audio fails, the same microphone stays open. A Teams self-test still fails
+   when it cannot open meeting audio.
+7. "Open the transcripts folder" opens the configured vault subfolder that contains the
+   year folders. The menu reports a missing folder without creating it.
 
 ## Known-unverified claims (VERIFY)
 
 Written from documentation, not yet measured on a real PC. Confirm each one and record the
 result here, including a negative result.
 
+- [ ] Use a slow meeting device. Verify that the indicator is visible before the first
+      microphone packet. Cancel from the menu and repeat with the panic shortcut.
+      Verify that no job appears, including after a restart.
+- [ ] Disconnect the meeting device at startup. Verify a continuous microphone recording
+      with one single track. Test sleep and quit during a slow start.
+- [ ] Open a custom transcript subfolder with spaces before and after the first note.
+- [ ] Check that setup and capture reject a vault linked to the audio folders through a junction.
+- [ ] Check log rotation on Windows with a log viewer open. A recording must continue.
+- [ ] With an open file in the queue, a discard stays pending until recovery deletes it.
+- [ ] During a call, setup returns without changing files or stopping capture.
+- [ ] Start a call while Whisper runs. Check that the worker stops the tool and resumes after the call.
 - [ ] The audio of a new Teams call comes from a descendant of the root `ms-teams.exe` (W-02).
 - [ ] `pu64QPCPosition` is valid on the process loopback stream (W-01). Self-test line
       "packets with an estimated timestamp" should be 0.

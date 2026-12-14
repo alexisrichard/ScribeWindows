@@ -1,4 +1,4 @@
-# Every check runs on Windows: the app targets Windows, and the pipeline's file locks and
+# Application tests run on Windows: the app targets Windows, and the pipeline's file locks and
 # renames behave differently there. A green macOS run proves nothing about them.
 name: ci
 
@@ -15,8 +15,10 @@ jobs:
   dotnet:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 10.0.x
       - run: dotnet build ScribeWindows.slnx -c Release
@@ -25,8 +27,10 @@ jobs:
   pipeline:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: ffmpeg for the tests that decode audio
         run: choco install ffmpeg -y --no-progress
       - name: pytest
@@ -41,11 +45,16 @@ jobs:
     needs: [dotnet, pipeline]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 10.0.x
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: check installer file ownership and capture lock
+        shell: powershell
+        run: ./tests/e2e/installer-safety.ps1
       - name: build the package
         shell: pwsh
         run: ./installer/build-package.ps1
@@ -62,16 +71,40 @@ jobs:
       - name: transcribe a synthetic meeting
         shell: powershell   # Windows PowerShell 5.1: it has System.Speech for the test voice
         run: ./tests/e2e/transcribe-synthetic.ps1 -Vault "$env:RUNNER_TEMP/vault"
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ScribeWindows-package
           path: dist/ScribeWindows-*.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: failure()
+          retention-days: 7
+
+  # Only an explicit release run on a version tag can request a signing identity.
+  attest-release:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'alexisrichard/ScribeWindows'
+    needs: package-and-e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: e2e-logs
-          path: |
-            ~/.local/state/scribe
-            ~/Scribe/failed
+          name: ScribeWindows-package
+      - name: attest the tested ZIP
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'ScribeWindows-*.zip'
+          create-storage-record: false
+      - name: verify the signed provenance against the tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          packages=(ScribeWindows-*.zip)
+          test "${#packages[@]}" -eq 1
+          gh attestation verify "${packages[0]}" --bundle "$BUNDLE" \
+            --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml"

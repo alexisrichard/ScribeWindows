@@ -32,40 +32,62 @@ internal sealed class CaptureEngine
     public string? SysError => _sys?.Error;
 
     /// <summary>Starts the capture into <paramref name="staging"/>. A null target means microphone only.</summary>
-    public void Start(string staging, CaptureTarget? target)
+    public async Task StartAsync(string staging, CaptureTarget? target, DateTimeOffset startedAt,
+                                 CancellationToken cancellation, bool allowMicrophoneOnly)
     {
         if (IsRunning) throw new InvalidOperationException("already recording");
-        _startedAt = DateTimeOffset.UtcNow;
-        _originHns = Now();
-
-        // Microphone only: one track, role "single", so that the pipeline diarizes it.
-        var micTrack = new AlignedTrack(Path.Combine(staging, target is null ? TrackFiles.Single : TrackFiles.Mic),
-                                        target is null ? Roles.Single : Roles.Mic,
-                                        _originHns, WasapiStream.SampleRate, ToleranceFrames, MicMaxGapFrames);
-        var mic = new WasapiStream("mic", () => AudioActivation.DefaultMicrophone(out _),
-                                   loopback: false, channels: 1, micTrack);
+        WasapiStream? mic = null;
         WasapiStream? sys = null;
-        try
+        _startedAt = startedAt;
+
+        void StartMicrophone()
         {
-            mic.Start(StartTimeout);
-            if (target is not null)
+            _originHns = Now();
+            var track = new AlignedTrack(Path.Combine(staging, target is null ? TrackFiles.Single : TrackFiles.Mic),
+                                         target is null ? Roles.Single : Roles.Mic,
+                                         _originHns, WasapiStream.SampleRate, ToleranceFrames, MicMaxGapFrames);
+            mic = new WasapiStream("mic", () => AudioActivation.DefaultMicrophone(out _),
+                                   loopback: false, channels: 1, track);
+            mic.Start(StartTimeout, cancellation);
+        }
+
+        void StartMeeting()
+        {
+            // The meeting app can be quiet. The microphone sets the ceiling for its timeline.
+            var track = new AlignedTrack(Path.Combine(staging, TrackFiles.Sys), Roles.Sys,
+                                         _originHns, WasapiStream.SampleRate, ToleranceFrames,
+                                         ceilingHns: () => mic!.Track.EndHns);
+            sys = new WasapiStream("sys", () => AudioActivation.ProcessTree(target!.ProcessId, StartTimeout),
+                                   loopback: true, channels: 2, track);
+            sys.Start(StartTimeout, cancellation);
+        }
+
+        void ReleaseMicrophone()
+        {
+            if (mic is not null && mic.Stop(StopTimeout)) mic.Track.Dispose();
+        }
+
+        void ReleaseMeeting()
+        {
+            var stream = sys;
+            sys = null;
+            if (stream is null || !stream.Stop(StopTimeout)) return;
+            stream.Track.Dispose();
+            // A failed activation can leave an empty WAV header. Recovery must not
+            // mistake that header for a second track.
+            if (stream.Track.Frames == 0)
             {
-                // No gap limit: the meeting app renders nothing while the far end is quiet. The
-                // ceiling is the microphone: the meeting-app track can never run far past it.
-                var sysTrack = new AlignedTrack(Path.Combine(staging, TrackFiles.Sys), Roles.Sys,
-                                                _originHns, WasapiStream.SampleRate, ToleranceFrames,
-                                                ceilingHns: () => micTrack.EndHns);
-                sys = new WasapiStream("sys", () => AudioActivation.ProcessTree(target.ProcessId, StartTimeout),
-                                       loopback: true, channels: 2, sysTrack);
-                sys.Start(StartTimeout);
+                try { File.Delete(stream.Track.Path); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log.Warn("could not remove empty meeting track");
+                }
             }
         }
-        catch
-        {
-            if (mic.Stop(StopTimeout)) micTrack.Dispose();
-            if (sys is not null && sys.Stop(StopTimeout)) sys.Track.Dispose();
-            throw;
-        }
+
+        await CaptureStartup.OpenAsync(StartMicrophone, target is null ? null : StartMeeting,
+                                       ReleaseMicrophone, ReleaseMeeting, cancellation,
+                                       allowMicrophoneOnly).ConfigureAwait(false);
         _mic = mic;
         _sys = sys;
     }

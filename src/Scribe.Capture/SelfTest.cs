@@ -49,7 +49,8 @@ internal static class SelfTest
         var engine = new CaptureEngine();
         try
         {
-            engine.Start(folder, target);
+            engine.StartAsync(folder, target, DateTimeOffset.UtcNow, CancellationToken.None,
+                              allowMicrophoneOnly: false).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {

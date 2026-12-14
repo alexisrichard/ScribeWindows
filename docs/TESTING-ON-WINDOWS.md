@@ -64,10 +64,14 @@ Expected: `mic ... carries audio`, `sys ... carries audio`, `RESULT PASS`, and
 
 ## 5. What to send back
 
-- The two `report.txt` files from `%USERPROFILE%\.local\state\scribe\self-test\`.
-- `%USERPROFILE%\.local\state\scribe\capture.log` and `worker.log`.
-- The two notes (check that they hold no confidential content first).
-- Your Windows version (`winver`) and the name of your microphone or headset.
-- Anything strange: an icon you could not find, a notification you did not understand.
+- Your Windows version, the steps you tried, the expected result and what happened.
+- The result of each self-test, including which track was silent.
+- If transcription failed, review this summary locally before sharing it.
 
-Do not send the audio files: they can hold private speech.
+  ```powershell
+  & "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe" status --report
+  ```
+
+Job IDs include recording times. Omit them if needed. Keep audio, transcripts, notes,
+full logs, configuration files and job folders private. Older releases may lack the report
+command. In that case, send only the stage that failed and any diagnostic code.

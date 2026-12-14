@@ -26,6 +26,7 @@ internal sealed class RecordingIndicator : Form
     };
     private readonly System.Windows.Forms.Timer _clock = new() { Interval = 1000 };
     private long _sinceTicks;
+    private string? _pending;
 
     public RecordingIndicator(ContextMenuStrip menu)
     {
@@ -37,7 +38,8 @@ internal sealed class RecordingIndicator : Form
         // Size the box from the widest text at the current scaling, so that 175 % or 200 %
         // never cuts the time.
         var text = TextRenderer.MeasureText("● REC 000:00", _label.Font);
-        Size = new Size(text.Width + 24, text.Height + 12);
+        var startup = TextRenderer.MeasureText("● REC Stopping", _label.Font);
+        Size = new Size(Math.Max(text.Width, startup.Width) + 24, text.Height + 12);
         Controls.Add(_label);
         ContextMenuStrip = menu;
         _label.ContextMenuStrip = menu;
@@ -56,14 +58,16 @@ internal sealed class RecordingIndicator : Form
         }
     }
 
-    public void ShowFrom(DateTimeOffset since)
+    public void ShowFrom(DateTimeOffset since, string? pending)
     {
+        _pending = pending;
         // The clock counts on a monotonic timer: a wall clock that steps must not change it.
         // Set the base only when the box appears: StateChanged (a language change) calls this again.
         if (!Visible)
             _sinceTicks = Environment.TickCount64 - (long)Math.Max(0, (DateTimeOffset.UtcNow - since).TotalMilliseconds);
         Render();
         Show();
+        if (pending is not null) Refresh();
         _clock.Start();
     }
 
@@ -76,7 +80,8 @@ internal sealed class RecordingIndicator : Form
     private void Render()
     {
         var elapsed = TimeSpan.FromMilliseconds(Environment.TickCount64 - _sinceTicks);
-        _label.Text = $"● REC {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
+        _label.Text = _pending is null ? $"● REC {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}"
+                                       : $"● REC {_pending}";
         // Every second, not only at start: a dock, an undock or a new primary screen during the
         // meeting must not leave the box outside the visible area, or under another topmost window.
         var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);

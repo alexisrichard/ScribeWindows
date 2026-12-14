@@ -18,12 +18,12 @@ public static class LanguageChoice
             {
                 var code = File.ReadAllText(path).Trim();
                 if (config.Languages.Contains(code)) return code;
-                Log.Warn($"{path} holds '{code}', which [transcribe.locales] does not list; using {config.DefaultLanguage}");
+                Log.Warn($"Language choice is missing from [transcribe.locales], using {config.DefaultLanguage}");
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"cannot read the language choice: {ex.Message}");
+            Log.Warn($"cannot read the language choice: {ex.GetType().Name}");
         }
         return config.DefaultLanguage;
     }

@@ -567,7 +567,7 @@ def test_whisper_command_pins_the_two_non_negotiables(cfg: Config, tmp_path: Pat
 
     calls = []
 
-    def fake_run(cmd, timeout_s=None):
+    def fake_run(cmd, timeout_s=None, **kwargs):
         calls.append(cmd)
         if cmd[0] == "whisper-cli":
             prefix = Path(cmd[cmd.index("-of") + 1])
@@ -614,7 +614,7 @@ def test_whisper_downsample_survives_interruption(cfg: Config, tmp_path: Path, m
     whisper = Config(**{**cfg.__dict__, "whisper_model": model, "whisper_vad_model": vad})
     work_prefix = tmp_path / "whisper-single"
 
-    def die(cmd, timeout_s=None):
+    def die(cmd, timeout_s=None, **kwargs):
         Path(cmd[-1]).write_bytes(b"RIFF truncated")
         raise ToolError("interrupted")
 

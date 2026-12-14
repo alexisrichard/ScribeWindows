@@ -2,30 +2,28 @@
 
 Invariants enforced here:
 - Exclusive lock — one worker, one job at a time (transcription uses most of the memory of a laptop).
-- Never runs while the capture app is recording (state-file contract below).
+- Never runs while the capture app is recording (see recording.py).
 - Interrupted jobs resume: stale processing/ folders go back to inbox/ on startup,
   and progress.json prevents repeating completed stages.
 """
 
 from __future__ import annotations
 
-import json
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import sys
-from datetime import timedelta
+import time
 
 from . import jobs
 from .config import Config
 from .jobs import Job
-from .stages import PIPELINE, StageError
+from .recording import JobDeferred, recording_active
+from .stages import PIPELINE, validate_track_roles
 from .util import (
-    ToolError,
-    parse_iso,
-    read_json,
     rename_with_retry,
     try_lock,
     unlock,
-    utc_now,
 )
 
 log = logging.getLogger("scribe")
@@ -33,10 +31,6 @@ log = logging.getLogger("scribe")
 
 class WorkerBusy(Exception):
     pass
-
-
-class JobDeferred(Exception):
-    """A recording started mid-job: back to inbox, resume after the meeting."""
 
 
 def acquire_lock(cfg: Config):
@@ -51,64 +45,17 @@ def acquire_lock(cfg: Config):
     return handle
 
 
-def recording_active(cfg: Config) -> bool:
-    """The capture app's state file contract:
-
-        ~/.local/state/scribe/recording.json
-        { "recording": true|false, "job_id": "...", "updated_at": "<ISO8601 UTC>" }
-
-    The capture app refreshes updated_at while recording. A stale timestamp
-    (older than recording_state_ttl_s) is treated as NOT recording — a crashed
-    capture app must not wedge the pipeline forever. Checked via this file, not
-    process inspection. The capture app must write the file atomically (temp
-    file, then rename), so that the worker never reads half a file.
-
-    An unreadable file is judged by its modification time. On Windows a read
-    can fail for a moment while the capture app replaces the file or a
-    scanner holds it. A file changed within the TTL means a live writer, so
-    the worker defers (invariant #3: never transcribe during a recording). A
-    file older than the TTL cannot belong to a live recording, so it cannot
-    wedge the pipeline either.
-    """
-    path = cfg.recording_state
-    if not path.exists():
-        return False
-    try:
-        state = read_json(path)
-    except (json.JSONDecodeError, OSError) as e:
-        try:
-            age_s = utc_now().timestamp() - path.stat().st_mtime
-        except OSError:
-            age_s = 0.0    # cannot even stat it: treat it as fresh, and defer
-        if age_s <= cfg.recording_state_ttl_s:
-            log.warning("recording.json unreadable (%s) but changed %.0fs ago; "
-                        "assuming recording, deferring", e, age_s)
-            return True
-        log.warning("recording.json unreadable (%s) and %.0fs old; assuming not recording",
-                    e, age_s)
-        return False
-    if not state.get("recording"):
-        return False
-    try:
-        updated = parse_iso(state["updated_at"])
-    except (KeyError, ValueError):
-        log.warning("recording.json missing updated_at; assuming not recording")
-        return False
-    if utc_now() - updated > timedelta(seconds=cfg.recording_state_ttl_s):
-        log.warning("recording.json is stale (last update %s); assuming not recording",
-                    state["updated_at"])
-        return False
-    return True
-
-
 def process_job(cfg: Config, job: Job) -> None:
     for stage_name, stage_fn in PIPELINE:
+        if jobs.discard_requested(cfg, job.path):
+            raise JobDeferred("the capture app requested deletion")
         if job.stage_done(stage_name):
+            if stage_name == "validate":
+                # Jobs validated by an older worker can still contain a lone mic.
+                validate_track_roles(job.meta())
             log.info("%s: %s already complete, skipping", job.id, stage_name)
             continue
-        # Invariant #3 (never transcribe during a recording) holds at stage
-        # granularity, not just between jobs: a long stage would otherwise
-        # compete with a live meeting for the CPU.
+        # The engine also checks between tracks and while a tool runs.
         if recording_active(cfg):
             raise JobDeferred(f"recording started before stage {stage_name}")
         log.info("%s: %s…", job.id, stage_name)
@@ -140,19 +87,22 @@ def drain(cfg: Config) -> int:
             pending = jobs.scan_inbox(cfg)
             if not pending:
                 break
-            job = jobs.claim(cfg, pending[0])
+            try:
+                job = jobs.claim(cfg, pending[0])
+            except FileNotFoundError:
+                # The capture app can withdraw a job between the scan and the rename.
+                if pending[0].exists():
+                    raise
+                continue
             try:
                 process_job(cfg, job)
             except JobDeferred as e:
-                log.info("%s: deferred (%s); back to inbox, will resume on next tick", job.id, e)
+                log.info("%s: deferred (%s), returning to inbox", job.id, e)
                 rename_with_retry(job.path, cfg.inbox / job.id)
                 break
-            except (StageError, ToolError) as e:
-                jobs.to_failed(cfg, job, stage=_current_stage(job), error=str(e))
-                continue
-            except Exception as e:  # noqa: BLE001 — unexpected bugs also go to failed/
-                log.exception("%s: unexpected error", job.id)
-                jobs.to_failed(cfg, job, stage=_current_stage(job), error=f"unexpected: {e!r}")
+            except Exception as error:
+                # Tool output and exception text can include meeting content.
+                jobs.to_failed(cfg, job, stage=_current_stage(job), error=error)
                 continue
             jobs.to_done(cfg, job)
             completed += 1
@@ -193,26 +143,63 @@ def _sweep_tmp(cfg: Config) -> None:
             log.info("sweeping abandoned staging folder %s", p.name)
             try:
                 shutil.rmtree(p)
-            except OSError as e:
+            except OSError:
                 # Housekeeping only. On Windows a scanner can hold a file open
                 # for a moment; the next run tries again. It must not stop the
                 # worker from draining the inbox.
-                log.warning("could not sweep %s (%s); will retry next run", p.name, e)
+                log.warning("could not sweep %s, will retry next run", p.name)
 
 
 def _current_stage(job: Job) -> str:
-    done = job.progress()["stages"]
+    progress = job.progress()
+    if not isinstance(progress, dict) or not isinstance(progress.get("stages"), dict):
+        return "progress"
+    done = progress["stages"]
     for stage_name, _ in PIPELINE:
         if stage_name not in done:
             return stage_name
     return "cleanup"
 
 
+class WorkerLog(RotatingFileHandler):
+    """Rotate weekly or at 1 MiB. Enforce expiry on the next write."""
+
+    week = 7 * 86400
+
+    def __init__(self, path: Path):
+        super().__init__(path, maxBytes=1_048_576, backupCount=1, encoding="utf-8", delay=True)
+        self.previous = Path(self.baseFilename + ".1")
+
+    @staticmethod
+    def age(path: Path) -> float:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return 0
+        # macOS and Windows expose the creation time. Also handle copied older logs.
+        return time.time() - min(getattr(info, "st_birthtime", info.st_mtime), info.st_mtime)
+
+    def shouldRollover(self, record):
+        if self.age(self.previous) >= 2 * self.week:
+            self.previous.unlink(missing_ok=True)
+        return self.age(Path(self.baseFilename)) >= self.week or super().shouldRollover(record)
+
+    def rotate(self, source, dest):
+        # Never log a retry through the very handler trying to rotate.
+        if Path(source).exists():
+            rename_with_retry(Path(source), Path(dest), replace=True, log_retries=False)
+
+    def doRollover(self):
+        super().doRollover()
+        if self.age(self.previous) >= 2 * self.week:
+            self.previous.unlink(missing_ok=True)
+
+
 def setup_logging(cfg: Config | None, verbose: bool = False) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     if cfg is not None:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(cfg.worker_log, encoding="utf-8"))
+        handlers.append(WorkerLog(cfg.worker_log))
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",

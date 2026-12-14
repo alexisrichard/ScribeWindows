@@ -193,7 +193,7 @@ class TestRenameWithRetry:
         else:
             job = make_job(cfg)
             job_dir = job.path
-            jobs.to_failed(cfg, job, stage="probe", error="boom")
+            jobs.to_failed(cfg, job, stage="probe", error=RuntimeError("boom"))
             target = cfg.failed / job_dir.name
         assert target.is_dir() and not job_dir.exists()
         assert len(attempts) == 2
@@ -240,13 +240,14 @@ class TestReplaceOverExistingTarget:
 # --- notify, run, housekeeping ---------------------------------------------------
 
 class TestNotify:
-    def test_windows_logs_and_runs_nothing(self, monkeypatch, caplog):
+    def test_windows_omits_notification_body_and_runs_nothing(self, monkeypatch, caplog):
         monkeypatch.setattr(util, "WINDOWS", True)
         monkeypatch.setattr(util.subprocess, "run",
                             lambda *a, **k: pytest.fail("no osascript on Windows"))
         with caplog.at_level(logging.WARNING, logger="scribe"):
             util.notify("scribe: job failed", "job x failed at probe")
-        assert "job x failed at probe" in caplog.text
+        assert "tray app" in caplog.text
+        assert "job x failed at probe" not in caplog.text
 
     def test_macos_uses_osascript(self, monkeypatch):
         calls = []
@@ -365,7 +366,7 @@ class TestEveryRenameSiteRetries:
         vad.write_bytes(b"x")
         whisper = Config(**{**cfg.__dict__, "whisper_model": model, "whisper_vad_model": vad})
 
-        def fake_run(cmd, timeout_s=None):
+        def fake_run(cmd, timeout_s=None, **kwargs):
             if cmd[0] == "whisper-cli":
                 prefix = Path(cmd[cmd.index("-of") + 1])
                 prefix.with_suffix(".json").write_text(json.dumps({"transcription": []}))
@@ -385,6 +386,7 @@ class TestEveryRenameSiteRetries:
         job.work.mkdir()
         monkeypatch.setattr(stages, "run",
                             lambda cmd, timeout_s=None: Path(cmd[-1]).write_bytes(b"opus"))
+        monkeypatch.setattr(stages, "ffprobe_duration_s", lambda *_: 60.0)
         stages._encode_mix(cfg, job, job.meta(), job.work / "mix.opus", 60.0)
         assert state["refused"] == 1
         assert (job.work / "mix.opus").read_bytes() == b"opus"
@@ -422,7 +424,7 @@ class TestRecordingGateUnreadable:
         def locked(path):
             raise PermissionError(13, "being used by another process")
 
-        monkeypatch.setattr(worker, "read_json", locked)
+        monkeypatch.setattr("scribe_pipeline.recording.read_json", locked)
         assert worker.recording_active(cfg) is True
 
     def test_old_unreadable_file_does_not_wedge(self, cfg):
@@ -465,3 +467,29 @@ class TestNoConsoleWindow:
     def test_elsewhere_no_flag_is_passed(self, monkeypatch):
         monkeypatch.setattr(util, "WINDOWS", False)
         assert util.no_window() == {}
+
+
+def test_locked_worker_log_retries_without_logging_its_own_retry(tmp_path, monkeypatch, caplog):
+    from scribe_pipeline.worker import WorkerLog
+
+    path = tmp_path / "worker.log"
+    path.write_bytes(b"x" * 1_048_576)
+    move = util.os.replace
+    calls = []
+
+    def interrupted(source, dest):
+        calls.append(dest)
+        if len(calls) == 1:
+            raise PermissionError("busy")
+        move(source, dest)
+
+    monkeypatch.setattr(util.os, "replace", interrupted)
+    monkeypatch.setattr(util.time, "sleep", lambda _: None)
+    handler = WorkerLog(path)
+    try:
+        handler.emit(logging.makeLogRecord({"msg": "fresh"}))
+    finally:
+        handler.close()
+    assert len(calls) == 2
+    assert path.read_text().strip() == "fresh"
+    assert "retry" not in caplog.text

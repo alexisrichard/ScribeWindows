@@ -276,6 +276,47 @@ public class RecoveryTests
     }
 
     [Fact]
+    public void A_locked_queued_recording_stays_pending_until_recovery_can_withdraw_it()
+    {
+        using var sandbox = new Sandbox();
+        var staging = Orphan(sandbox, TimeSpan.FromSeconds(31), TrackFiles.Mic);
+        var id = Path.GetFileName(staging);
+        var queued = Path.Combine(sandbox.Config.Inbox, id);
+        FileOps.MoveDirectory(staging, queued);
+        var result = JobWriter.Withdraw(sandbox.Config, id, (_, _) => throw new IOException("locked"));
+        Assert.Equal(JobWriter.DiscardResult.Pending, result);
+        Assert.True(File.Exists(Path.Combine(queued, TrackFiles.Mic)));
+        Assert.True(JobWriter.DiscardRequested(staging));
+        var outcome = Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow));
+        Assert.Equal("deleted", outcome.Action);
+        Assert.False(Directory.Exists(queued));
+        Assert.False(JobWriter.DiscardRequested(staging));
+    }
+
+    [Fact]
+    public void An_unknown_or_claimed_job_is_not_reported_as_deleted()
+    {
+        using var sandbox = new Sandbox();
+        var id = JobId.Make(DateTimeOffset.UtcNow);
+        Assert.Equal(JobWriter.DiscardResult.Failed, JobWriter.Withdraw(sandbox.Config, id));
+        Directory.CreateDirectory(Path.Combine(sandbox.Config.JobsRoot, "processing", id));
+        Assert.Equal(JobWriter.DiscardResult.AlreadyClaimed, JobWriter.Withdraw(sandbox.Config, id));
+    }
+
+    [Fact]
+    public void The_request_survives_partial_removal_of_the_tombstone()
+    {
+        using var sandbox = new Sandbox();
+        var staging = Orphan(sandbox, TimeSpan.FromSeconds(31), TrackFiles.Mic);
+        Assert.False(JobWriter.Discard(staging, _ => false));
+        File.Delete(Path.Combine(staging, JobWriter.DiscardedMarker));
+        File.WriteAllBytes(Path.Combine(staging, JobWriter.OwnerMarker), []);
+        var outcome = Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow));
+        Assert.Equal("deleted", outcome.Action);
+        Assert.False(Directory.Exists(staging));
+    }
+
+    [Fact]
     public void A_discard_whose_delete_fails_is_deleted_by_recovery_and_never_becomes_a_job()
     {
         using var sandbox = new Sandbox();

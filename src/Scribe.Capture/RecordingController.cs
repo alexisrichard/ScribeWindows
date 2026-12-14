@@ -23,6 +23,9 @@ internal sealed class RecordingController : IDisposable
     private CaptureTarget? _target;
     private string? _startupNote;
     private bool _stateCleared;
+    private CancellationTokenSource? _startup;
+    private DateTimeOffset _startingAt;
+    private bool _discardStartup;
 
     public RecordingController(ScribeConfig config, Action<UserNotice> notify)
     {
@@ -48,7 +51,7 @@ internal sealed class RecordingController : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"cannot save the language choice: {ex.Message}");
+            Log.Warn($"cannot save the language choice: {ex.GetType().Name}");
         }
         Language = code;
         Log.Info($"meeting language set to {code}");
@@ -61,11 +64,13 @@ internal sealed class RecordingController : IDisposable
     /// <summary>Raised after a job lands in inbox/. The worker supervisor starts the pipeline.</summary>
     public event Action? JobQueued;
 
-    public bool IsRecording => _engine.IsRunning;
+    public bool IsStarting => _startup is not null;
+    public bool IsCancelling => _startup?.IsCancellationRequested == true;
+    public bool IsRecording => IsStarting || _engine.IsRunning;
 
     /// <summary>The job that records now, or null. The discard confirmation keeps it.</summary>
     public string? CurrentJobId => IsRecording ? _jobId : null;
-    public DateTimeOffset? Since => IsRecording ? _engine.StartedAt : null;
+    public DateTimeOffset? Since => IsStarting ? _startingAt : IsRecording ? _engine.StartedAt : null;
     public string ModeLabel { get; private set; } = "";
 
     /// <summary>"Teams meeting": the first quick-list app that runs. Never refuses (D-23).</summary>
@@ -85,58 +90,106 @@ internal sealed class RecordingController : IDisposable
 
     public void StartApp(CaptureTarget target) => Begin(target, target.AppName, null);
 
-    private void Begin(CaptureTarget? target, string label, string? startupNote)
+    // Menu event entry point. All transitions run on the UI thread. The engine
+    // owns the device waits and releases the streams before a cancelled start returns.
+    private async void Begin(CaptureTarget? target, string label, string? startupNote)
     {
         if (IsRecording) return;
+        using var startup = new CancellationTokenSource();
+        _startup = startup;
+        _startingAt = DateTimeOffset.UtcNow;
+        _discardStartup = false;
+        ModeLabel = label;
         try
         {
-            StartEngine(target);
+            (_staging, _jobId) = JobWriter.MakeStaging(_config, _startingAt);
+            WriteState(recording: true);
+            _heartbeat.Start();
+            StateChanged?.Invoke();
+            await _engine.StartAsync(_staging, target, _startingAt, startup.Token,
+                                     allowMicrophoneOnly: true);
         }
-        catch (Exception ex) when (target is not null)
+        catch (Exception ex) when (!startup.IsCancellationRequested)
         {
-            // Nothing may refuse: if the app's audio cannot be captured, record the room.
-            Log.Error($"system audio capture failed for {target.ProcessName}: {ex.Message}");
-            Discard();
-            startupNote = $"capture of {target.ProcessName} failed ({ex.Message}): microphone only";
+            _startup = null;
+            StopTimers();
+            Fail(ex);
+            return;
+        }
+        catch (Exception) when (startup.IsCancellationRequested)
+        {
+            // Cancellation can also interrupt an activation that is already failing.
+        }
+
+        if (startup.IsCancellationRequested)
+        {
+            await FinishCancelledStart();
+            return;
+        }
+        _startup = null;
+        if (target is not null && _engine.IsMicOnly)
+        {
+            startupNote = $"Capture of {target.ProcessName} failed. Microphone only.";
             target = null;
-            try
+        }
+        _target = target;
+        _startupNote = startupNote;
+        _monitor = new ProgressMonitor(hasSys: target is not null);
+        _watchdog.Start();
+        Log.Info($"recording {_jobId}: {label}, target {target?.ProcessName ?? "none (microphone only)"}");
+        StateChanged?.Invoke();
+        _notify(new("Recording started",
+            $"{startupNote ?? label}. Language: {LanguageChoice.DisplayName(Language)} (change it in the menu if it is wrong)."));
+    }
+
+    private void CancelStartup(bool discard)
+    {
+        if (_startup is null) return;
+        if (discard && !_discardStartup)
+        {
+            _discardStartup = true;
+            if (_staging is not null) JobWriter.RequestDiscard(_staging);
+        }
+        _startup.Cancel();
+        StateChanged?.Invoke();
+    }
+
+    private async Task FinishCancelledStart()
+    {
+        try
+        {
+            // Cancellation may arrive after the devices opened but before the
+            // continuation ran. Stop this engine before allowing a new recording.
+            if (_engine.IsRunning) await Task.Run(() => _engine.Stop());
+            if (_discardStartup && _staging is { } folder)
             {
-                StartEngine(null);
+                var result = await Task.Run(() => JobWriter.DeleteCapture(folder));
+                ReportDiscard(result, _jobId!);
             }
-            catch (Exception inner)
+            else
             {
-                Fail(inner);
-                return;
+                // A suspend or shutdown is not a request to discard audio.
+                Log.Info("startup interrupted, leaving partial capture for recovery");
             }
         }
         catch (Exception ex)
         {
-            Fail(ex);
-            return;
+            Log.Error($"startup cleanup failed: {ex.GetType().Name}");
+            _notify(new("Check recording", "Scribe could not confirm cleanup. Check the jobs folder."));
         }
-
-        _target = target;
-        _startupNote = startupNote;
-        ModeLabel = label;
-        _monitor = new ProgressMonitor(hasSys: target is not null);
-        WriteState(recording: true);
-        _heartbeat.Start();
-        _watchdog.Start();
-        Log.Info($"recording {_jobId}: {label}, target {target?.ProcessName ?? "none (microphone only)"}");
-        _notify(new("Recording started",
-            $"{startupNote ?? label}. Language: {LanguageChoice.DisplayName(Language)} (change it in the menu if it is wrong)."));
-        StateChanged?.Invoke();
-    }
-
-    private void StartEngine(CaptureTarget? target)
-    {
-        (_staging, _jobId) = JobWriter.MakeStaging(_config, DateTimeOffset.UtcNow);
-        _engine.Start(_staging, target);
+        finally
+        {
+            StopTimers();
+            WriteState(recording: false);
+            _startup = null;
+            Reset();
+        }
     }
 
     private void Fail(Exception ex)
     {
-        Log.Error($"capture did not start: {ex}");
+        WriteState(recording: false);
+        Log.Error($"capture did not start: {ex.GetType().Name}");
         Discard();
         _notify(new("Recording did not start", ex.Message));
         StateChanged?.Invoke();
@@ -146,7 +199,7 @@ internal sealed class RecordingController : IDisposable
     private bool Discard()
     {
         bool gone = _staging is null || JobWriter.Discard(_staging);
-        if (!gone) Log.Warn($"{_staging} is not fully deleted; recovery deletes it later");
+        if (!gone) Log.Warn("could not confirm deletion of the staging folder");
         _staging = null;
         _jobId = null;
         return gone;
@@ -160,6 +213,11 @@ internal sealed class RecordingController : IDisposable
     /// </summary>
     public void Stop(string? reason = null)
     {
+        if (IsStarting)
+        {
+            CancelStartup(discard: false);
+            return;
+        }
         if (!IsRecording || _staging is null || _jobId is null) return;
         try
         {
@@ -167,7 +225,7 @@ internal sealed class RecordingController : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error($"stop failed: {ex}");
+            Log.Error($"stop failed: {ex.GetType().Name}");
             _notify(new("Problem while stopping the recording",
                 $"{ex.Message}. The audio stays in the jobs folder; Scribe tries again later."));
         }
@@ -224,7 +282,7 @@ internal sealed class RecordingController : IDisposable
         {
             // The audio stays in .tmp/ with its owner marker. If meta.json was written, recovery
             // only finishes the move and keeps the declared language.
-            Log.Error($"failed to emit job {_jobId}: {ex}");
+            Log.Error($"failed to emit job {_jobId}: {ex.GetType().Name}");
             _notify(new("Could not queue the recording", $"{ex.Message}. Scribe tries again in 10 minutes."));
             return;
         }
@@ -244,64 +302,48 @@ internal sealed class RecordingController : IDisposable
     {
         if (expectedJobId is not null && (!IsRecording || _jobId != expectedJobId))
         {
-            WithdrawSaved(expectedJobId);
+            ReportDiscard(JobWriter.Withdraw(_config, expectedJobId), expectedJobId);
             return;
         }
         if (!IsRecording) return;
-        bool gone = false;
+        if (IsStarting)
+        {
+            CancelStartup(discard: true);
+            return;
+        }
+        var id = _jobId!;
+        var result = JobWriter.DiscardResult.Failed;
         try
         {
             StopTimers();
             _engine.Stop();
-            gone = Discard();
+            result = JobWriter.DeleteCapture(_staging!);
         }
         catch (Exception ex)
         {
-            Log.Error($"discard failed: {ex}");
+            Log.Error($"discard failed: {ex.GetType().Name}");
         }
         finally
         {
             WriteState(recording: false);
             Reset();
         }
-        Log.Info(gone ? "recording discarded by the user" : "recording discard incomplete");
-        _notify(gone
-            ? new("Recording discarded", "Nothing was saved.")
-            : new("Recording NOT fully deleted",
-                  "A file was in use. Scribe deletes it at its next check, and it never becomes a transcript."));
+        ReportDiscard(result, id);
     }
 
-    /// <summary>
-    /// Deletes a job that stopped and was saved while the user confirmed its discard. The worker
-    /// claims a job with a rename out of inbox/; this method also uses a rename, so only one of
-    /// the two can win. If the worker won, the method says so: it never claims a delete that
-    /// did not happen.
-    /// </summary>
-    private void WithdrawSaved(string jobId)
+    private void ReportDiscard(JobWriter.DiscardResult result, string id)
     {
-        Log.Info($"discard confirmed for {jobId}, which had already stopped");
-        var staging = Path.Combine(_config.Tmp, jobId);
-        try
+        Log.Info($"discard {id}: {result}");
+        _notify(result switch
         {
-            if (!Directory.Exists(staging))
-                FileOps.MoveDirectory(Path.Combine(_config.Inbox, jobId), staging);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            var taken = new[] { "processing", "done", "failed" }
-                .Any(state => Directory.Exists(Path.Combine(_config.JobsRoot, state, jobId)));
-            Log.Warn($"cannot withdraw {jobId}: {ex.Message}");
-            _notify(taken
-                ? new("Recording NOT deleted",
-                      $"It stopped and was saved while you confirmed, and the pipeline already has it ({jobId}). Delete its transcript by hand.")
-                : new("Recording discarded", "It stopped while you confirmed and was too short to keep. Nothing was saved."));
-            return;
-        }
-        bool gone = JobWriter.Discard(staging);
-        _notify(gone
-            ? new("Recording discarded", "It had stopped and was queued while you confirmed. Scribe removed it. Nothing was saved.")
-            : new("Recording NOT fully deleted",
-                  "A file was in use. Scribe deletes it at its next check, and it never becomes a transcript."));
+            JobWriter.DiscardResult.Deleted => new("Recording discarded", "Scribe deleted the recording."),
+            JobWriter.DiscardResult.Pending => new("Deletion pending",
+                "Files remain. Scribe will try again when idle."),
+            JobWriter.DiscardResult.AlreadyClaimed => new("Recording NOT deleted",
+                $"The pipeline already took {id}. Check the recording and its transcript."),
+            _ => new("Deletion not confirmed",
+                $"Scribe cannot confirm deletion of {id}. Check the jobs folder before restarting.")
+        });
     }
 
     /// <summary>The computer goes to sleep: a recording cannot continue, so save it now.</summary>
@@ -326,12 +368,12 @@ internal sealed class RecordingController : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error($"recovery failed: {ex}");
+            Log.Error($"recovery failed: {ex.GetType().Name}");
             return;
         }
         foreach (var outcome in outcomes)
         {
-            if (outcome.Action != "skipped") Log.Info($"recovery {outcome.JobId}: {outcome.Action} {outcome.Detail}");
+            if (outcome.Action != "skipped") Log.Info($"recovery {outcome.JobId}: {outcome.Action}");
             if (outcome.Action is "recovered" or "moved")
             {
                 _notify(new("Recovered a recording", $"{outcome.JobId} is now queued for transcription."));
@@ -355,7 +397,7 @@ internal sealed class RecordingController : IDisposable
         switch (verdict)
         {
             case ProgressMonitor.Verdict.WarnSysLost when sysError is not null:
-                Log.Error($"meeting audio lost: {sysError}");
+                Log.Error("meeting audio lost");
                 _notify(new("Lost the meeting audio",
                     "The capture of the meeting app stopped. The microphone keeps recording. "
                     + "To get both sides again, stop and start the recording."));
@@ -370,7 +412,7 @@ internal sealed class RecordingController : IDisposable
                 Stop("no microphone audio for 20 seconds, possibly a device change");
                 break;
             case ProgressMonitor.Verdict.FinalizeWriteError:
-                Log.Error($"stopping capture: {micError}");
+                Log.Error("microphone error, stopping capture");
                 Stop($"the recording failed ({micError})");
                 break;
         }
@@ -386,7 +428,7 @@ internal sealed class RecordingController : IDisposable
         catch (Exception ex)
         {
             // Without this file the worker can transcribe during a live meeting. Never fail silently.
-            Log.Error($"cannot write recording state: {ex.Message}");
+            Log.Error($"cannot write recording state: {ex.GetType().Name}");
             _notify(new("Cannot signal the pipeline",
                 "recording.json is not writable. Transcription can run during meetings."));
         }

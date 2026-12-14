@@ -15,6 +15,7 @@ import string
 from datetime import datetime
 from pathlib import Path
 
+from . import diagnostics
 from .config import Config
 from .util import atomic_write_json, iso_utc, notify, read_json, rename_with_retry, utc_now
 
@@ -75,6 +76,19 @@ class Job:
         return self.progress()["stages"].get(stage)
 
 
+def discard_requested(cfg: Config, path: Path) -> bool:
+    """The capture app owns deletion. An uncertain request must not publish a note."""
+    for marker in (cfg.tmp / f".discard-{path.name}", path / ".scribe-capture-discarded"):
+        try:
+            marker.stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            log.warning("cannot check discard request for %s", path.name)
+        return True
+    return False
+
+
 def scan_inbox(cfg: Config) -> list[Path]:
     """Complete jobs waiting in inbox, oldest first.
 
@@ -85,7 +99,7 @@ def scan_inbox(cfg: Config) -> list[Path]:
         return []
     ready = [
         p for p in cfg.inbox.iterdir()
-        if p.is_dir() and (p / "meta.json").exists()
+        if p.is_dir() and (p / "meta.json").exists() and not discard_requested(cfg, p)
     ]
     return sorted(ready, key=lambda p: p.name)
 
@@ -115,14 +129,15 @@ def claim(cfg: Config, inbox_path: Path) -> Job:
     return Job(target)
 
 
-def to_failed(cfg: Config, job: Job, stage: str, error: str) -> None:
+def to_failed(cfg: Config, job: Job, stage: str, error: Exception) -> None:
     """Move to failed/ with a readable reason, and tell the human.
 
     failed/ is a place that gets looked at — anything landing there notifies.
     """
+    summary = diagnostics.report(stage, error)
     atomic_write_json(job.path / "failure.json", {
         "stage": stage,
-        "error": error,
+        **summary,
         "failed_at": iso_utc(utc_now()),
     })
     target = cfg.failed / job.path.name
@@ -131,7 +146,7 @@ def to_failed(cfg: Config, job: Job, stage: str, error: str) -> None:
         target = cfg.failed / f"{job.path.name}-attempt{counter}"
         counter += 1
     rename_with_retry(job.path, target)
-    log.error("%s failed at %s: %s", job.id, stage, error)
+    log.error("%s failed at %s: %s", job.id, stage, summary["error"])
     notify("scribe: job failed", f"{job.id} failed at {stage} — see failed/")
 
 
@@ -154,10 +169,10 @@ def prune_done(cfg: Config) -> int:
         if p.is_dir() and p.stat().st_mtime < cutoff:
             try:
                 shutil.rmtree(p)
-            except OSError as e:
+            except OSError:
                 # Housekeeping only: a scanner can hold a file open for a
                 # moment on Windows. The next run tries again.
-                log.warning("could not prune %s from done/ (%s); will retry next run", p.name, e)
+                log.warning("could not prune %s from done/, will retry next run", p.name)
                 continue
             log.info("pruned %s from done/", p.name)
             pruned += 1

@@ -50,7 +50,8 @@ recording without the knowledge of the participants is illegal.
 ## Install without an assistant
 
 1. Open the [latest release](https://github.com/alexisrichard/ScribeWindows/releases/latest).
-2. Download `ScribeWindows-<version>.zip` (under "Assets") and extract it.
+2. Download `ScribeWindows-<version>.zip` under "Assets". [Verify the package](docs/RELEASE.md)
+   before extracting it.
 3. In the extracted folder, open PowerShell and run:
 
    ```powershell
@@ -63,6 +64,55 @@ recording without the knowledge of the participants is illegal.
 For a first test on a new PC, follow [docs/TESTING-ON-WINDOWS.md](docs/TESTING-ON-WINDOWS.md).
 
 Requirements: x64 Windows 11, or Windows 10 build 20348 or later. No administrator right.
+
+## Storage and diagnostics
+
+Use `& "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe"` in PowerShell for `scribe` below.
+
+Keep recordings, the archive and the state directory on local storage outside the vault.
+Scribe checks the folders at startup. The vault receives Markdown transcripts. Anyone
+with access through sync, a backup or an assistant can read them. Scribe cannot detect
+every folder monitored by other software.
+
+- `scribe status --storage` shows the local paths and the size of failed jobs. A failed
+  job can contain the only copy of a recording. Review it locally before deleting anything.
+- `scribe status --report` prints JSON with queue counts and failure details limited to
+  job ID, stage, diagnostic code and an optional segment index. Review before sharing.
+  The job ID includes the recording time. The report excludes paths and meeting content.
+- `worker.log` and `capture.log` rotate weekly or around 1 MiB, keeping one previous file.
+  On the next write, Scribe removes logs at least 14 days old. Older installations may
+  have written sensitive information into logs and failure reports. Their contents are
+  never rewritten by the reporting command.
+
+## Processing and recovery
+
+`scribe process` returns 0 after it queues the input. With `--run`, the result applies to
+that job even if the worker handles other recordings.
+
+| Exit code | Result |
+| --- | --- |
+| 0 | The job finished. |
+| 1 | Enqueue or processing failed, or completion could not be confirmed. Check `scribe status`. |
+| 3 | The job is still queued or in progress. Keep its ID. Do not enqueue it a second time. |
+
+Both apps accept v1 jobs from macOS, Windows, USB and manual import. They deploy separate
+copies of the schema. Each recording must have one `single` track or a `mic` and a `sys`
+track. For an older one-track job labelled `mic`, check the original first. If it contains
+the whole room, import the original as a single file with `scribe process <file> --language fr`
+using the correct language. If a meeting track is missing, recover that track first.
+Keep the failed job until you verify the new note and archive.
+
+The worker checks a cached mix before reuse and rebuilds it from the originals if needed.
+`scribe retention` previews expiry. Only `--apply` deletes audio. The archive year, job ID
+and UTC start in v1 metadata must agree. Scribe skips ambiguous entries for manual review.
+
+## Changing the installation folder or model
+
+If setup detects paths generated for another folder or model, review the listed keys.
+To accept those changes, repeat your installation command with `-MigrateConfig`.
+Setup checks the effective files before it replaces the configuration. It keeps a uniquely
+named backup next to `config.toml` and preserves custom paths, vault and settings.
+If a custom tool is missing, correct its path manually. The calendar helper is optional.
 
 ## Repository
 

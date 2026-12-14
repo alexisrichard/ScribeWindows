@@ -23,6 +23,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly Icon _recordingIcon = DrawIcon(recording: true);
     private readonly FileSystemWatcher? _failedWatcher;
     private readonly SynchronizationContext _ui;
+    private bool _quitWhenIdle;
     private readonly System.Windows.Forms.Timer _recoveryTimer = new() { Interval = 10 * 60 * 1000 };
 
     public TrayApp(ScribeConfig config)
@@ -62,7 +63,14 @@ internal sealed class TrayApp : ApplicationContext
     private void BuildMenu()
     {
         _menu.Items.Clear();
-        if (_recorder.IsRecording)
+        if (_recorder.IsStarting)
+        {
+            string status = _recorder.IsCancelling ? "Stopping" : "Starting";
+            _menu.Items.Add(new ToolStripMenuItem($"{status}: {_recorder.ModeLabel}") { Enabled = false });
+            if (!_recorder.IsCancelling)
+                _menu.Items.Add($"Cancel and discard ({PanicHotkey.Description})", null, (_, _) => ConfirmDiscard());
+        }
+        else if (_recorder.IsRecording)
         {
             _menu.Items.Add(new ToolStripMenuItem($"Recording: {_recorder.ModeLabel}") { Enabled = false });
             _menu.Items.Add("Stop and save", null, (_, _) => _recorder.Stop());
@@ -97,7 +105,7 @@ internal sealed class TrayApp : ApplicationContext
         var login = new ToolStripMenuItem("Start at login") { Checked = LoginItem.IsEnabled() };
         login.Click += (_, _) => LoginItem.SetEnabled(!login.Checked);
         _menu.Items.Add(login);
-        _menu.Items.Add("Open the transcripts folder", null, (_, _) => OpenFolder(_config.JobsRoot));
+        _menu.Items.Add("Open the transcripts folder", null, (_, _) => OpenTranscripts());
         _menu.Items.Add("Open the log", null, (_, _) => OpenFolder(_config.StateDir));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Quit Scribe", null, (_, _) => Quit());
@@ -116,19 +124,26 @@ internal sealed class TrayApp : ApplicationContext
     private void UpdateState()
     {
         bool recording = _recorder.IsRecording;
+        if (!recording && _quitWhenIdle)
+        {
+            _quitWhenIdle = false;
+            ExitThread();
+            return;
+        }
         _icon.Icon = recording ? _recordingIcon : _idleIcon;
         // NotifyIcon.Text is limited to 127 characters.
         var language = LanguageChoice.DisplayName(_recorder.Language);
-        var text = recording ? $"Scribe: RECORDING ({_recorder.ModeLabel}, {language})"
+        string? pending = _recorder.IsCancelling ? "Stopping" : _recorder.IsStarting ? "Starting" : null;
+        var text = recording ? $"Scribe: {pending ?? "RECORDING"} ({_recorder.ModeLabel}, {language})"
                              : $"Scribe: not recording ({language})";
         _icon.Text = text.Length > 127 ? text[..127] : text;
-        if (recording) _indicator.ShowFrom(_recorder.Since!.Value);
+        if (recording) _indicator.ShowFrom(_recorder.Since!.Value, pending);
         else _indicator.Hide();
     }
 
     private void Notify(UserNotice notice)
     {
-        Log.Info($"notice: {notice.Title}: {notice.Body}");
+        Log.Info($"notice: {notice.Title}");
         _icon.ShowBalloonTip(5000, notice.Title, notice.Body, ToolTipIcon.None);
     }
 
@@ -153,9 +168,18 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (_recorder.IsRecording)
         {
-            var answer = MessageBox.Show("A recording is in progress. Save it and quit?", "Scribe",
+            var prompt = _recorder.IsStarting
+                ? "Stop startup and quit? Scribe checks partial audio at the next start."
+                : "A recording is in progress. Save it and quit?";
+            var answer = MessageBox.Show(prompt, "Scribe",
                                          MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (answer != DialogResult.OK) return;
+            if (_recorder.IsStarting)
+            {
+                _quitWhenIdle = true;
+                _recorder.Stop("you quit Scribe");
+                return;
+            }
             _recorder.Stop("you quit Scribe");
         }
         ExitThread();
@@ -180,9 +204,19 @@ internal sealed class TrayApp : ApplicationContext
         base.Dispose(disposing);
     }
 
+    private void OpenTranscripts()
+    {
+        var path = _config.TranscriptDirectory;
+        if (path is null)
+            Notify(new("Cannot open transcripts", "Check the vault and transcript folder in config.toml."));
+        else if (!Directory.Exists(path))
+            Notify(new("No transcript folder yet", "Scribe creates it when it publishes the first transcript."));
+        else
+            OpenFolder(path);
+    }
+
     private static void OpenFolder(string path)
     {
-        Directory.CreateDirectory(path);
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true })?.Dispose();
     }
 

@@ -82,7 +82,7 @@ public static class FileOps
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"cannot delete {path}: {ex.Message}");
+            Log.Warn($"cannot delete: {ex.GetType().Name}");
         }
         return !Directory.Exists(path);
     }

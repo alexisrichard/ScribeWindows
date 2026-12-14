@@ -49,12 +49,14 @@ internal sealed class WasapiStream
     public string? Error { get; private set; }
 
     /// <summary>Starts the thread and waits until the stream runs. Throws if it cannot start.</summary>
-    public void Start(TimeSpan timeout)
+    public void Start(TimeSpan timeout, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
+        using var registration = cancellation.Register(() => _stopRequested = true);
         _thread = new Thread(Run) { IsBackground = true, Name = $"capture-{_name}" };
         _thread.SetApartmentState(ApartmentState.MTA);
         _thread.Start();
-        if (!_started.Wait(timeout))
+        if (!_started.Wait(timeout, cancellation))
         {
             _stopRequested = true;
             throw new TimeoutException($"{_name} stream did not start");
@@ -88,11 +90,14 @@ internal sealed class WasapiStream
         WaveFormatEx format;
         try
         {
+            if (_stopRequested) throw new OperationCanceledException();
             (client, format) = Initialize();
             AudClnt.Check(client.SetEventHandle(packetReady.SafeWaitHandle.DangerousGetHandle()), "SetEventHandle");
             var iid = AudClnt.IidAudioCaptureClient;
             AudClnt.Check(client.GetService(ref iid, out var service), "GetService");
             capture = (IAudioCaptureClient)service;
+            // A device can finish its asynchronous activation after the user cancels.
+            if (_stopRequested) throw new OperationCanceledException();
             AudClnt.Check(client.Start(), "IAudioClient.Start");
         }
         catch (Exception ex)

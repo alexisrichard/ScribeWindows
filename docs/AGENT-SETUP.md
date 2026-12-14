@@ -124,6 +124,9 @@ Notes for the answers:
 
 Run this block as one script (see [Shell](#shell)). Replace the three values on the first lines.
 It downloads the latest release, checks its SHA-256, and runs the installer.
+For releases with signed provenance, insert [the verification step](RELEASE.md)
+at the marked line before running the script. Use the reviewed commit and release tag.
+Stop on a failed verification.
 
 ```powershell
 $Vault = 'C:\Users\<name>\Documents\Obsidian\Scribe'   # answer 1, a full path
@@ -139,9 +142,10 @@ if (-not $asset.digest) { throw 'the release gives no SHA-256: stop' }
 $dir = Join-Path $env:USERPROFILE "Downloads\ScribeWindows-$($rel.tag_name)"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $zip = Join-Path $dir $asset.name
-curl.exe -fL --silent --show-error -o $zip $asset.browser_download_url
+curl.exe -fL --proto '=https' --proto-redir '=https' --silent --show-error -o $zip $asset.browser_download_url
 if ($LASTEXITCODE -ne 0) { throw 'download failed' }
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne ($asset.digest -replace '^sha256:', '')) { throw 'checksum mismatch: do not install' }
+# For attested releases, verify provenance here before extraction.
 Expand-Archive $zip -DestinationPath $dir -Force
 Write-Host "package folder: $dir"
 $installArgs = @{ Vault = $Vault; Language = $Language; Unattended = $true }
@@ -158,7 +162,11 @@ The install succeeds when the script ends with exit code 0, and a line starts wi
 Do not work around it. Remember the package folder: phase 4 uses it.
 
 The installer writes `config.toml` in `.config\scribe\` of the user's profile. A second run keeps
-this file: `-Vault` and `-Language` apply only when the installer creates it.
+this file. The installer uses `-Vault` and `-Language` only when it creates the file.
+If setup lists paths from a previous installation or a different model, review those paths.
+After the user confirms the move or model change, repeat setup with `-MigrateConfig`.
+The installer checks required tools and models before it updates the generated values.
+It saves a copy of the previous config next to the file. Custom paths stay unchanged.
 
 ### Apply the other answers
 
@@ -200,8 +208,11 @@ sound during the test.
 3. The user chooses "Stop and save".
 4. Some minutes later, a note is in `<vault>\_scribe\transcripts\<year>\`.
 
-If no note comes, run `& "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe" status`. Then read
-`$env:USERPROFILE\.local\state\scribe\worker.log` and the folder `$env:USERPROFILE\Scribe\failed\`.
+If no note appears, run `& "$env:LOCALAPPDATA\Scribe\venv\Scripts\scribe.exe" status --report`.
+Review only the stage and diagnostic code needed for troubleshooting. Job IDs include
+recording times. On earlier releases, ask the user to check the stage locally.
+The user can review folders and failed job size locally with `status --storage`.
+Keep audio, notes, raw logs and the contents of failed jobs private.
 
 ## Phase 4: configure the treatment (optional)
 
@@ -283,7 +294,8 @@ Show the meeting note. Ask what to change, and write each change into `treatment
   folder, and say "Treat my new transcripts". The assistant reads `AGENTS.md` and follows
   `_scribe/treatment.md`.
 - **Change the treatment:** ask the assistant to change `_scribe/treatment.md`.
-- **Update Scribe:** do phase 3 again. The installer keeps the config.
+- **Update Scribe.** Wait for the recording and transcription to finish. Quit Scribe, then repeat phase 3.
+  Setup keeps the config. It does not stop running processes.
 - **Uninstall:** run `install.ps1 -Uninstall` from the package folder. It keeps the
   recordings, the transcripts, the config and the vault.
 

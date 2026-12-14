@@ -36,6 +36,10 @@ class DiarizationError(Exception):
     pass
 
 
+class MissingModel(DiarizationError):
+    """The speaker model is unavailable."""
+
+
 def run_diarization(cfg: Config, audio: Path, spans: list[tuple[float, float]],
                     num_speakers: int) -> list[dict]:
     """Label each (start, end) span. Returns turns aligned 1:1 with the spans
@@ -47,7 +51,7 @@ def run_diarization(cfg: Config, audio: Path, spans: list[tuple[float, float]],
 
     embedding_model = cfg.diarize_models_dir / cfg.diarize_embedding_model
     if not embedding_model.exists():
-        raise DiarizationError(f"model missing: {embedding_model} — run the installer")
+        raise MissingModel("model missing")
 
     try:
         proc = subprocess.run(

@@ -21,6 +21,21 @@ public static class Recovery
     {
         var outcomes = new List<Outcome>();
         if (!Directory.Exists(config.Tmp)) return outcomes;
+        // A locked inbox folder can remain after a confirmed discard.
+        if (Directory.Exists(config.Inbox))
+        {
+            foreach (var queued in Directory.EnumerateDirectories(config.Inbox))
+            {
+                var id = Path.GetFileName(queued);
+                var staging = Path.Combine(config.Tmp, id);
+                if (Directory.Exists(staging) || !File.Exists(Path.Combine(queued, JobWriter.OwnerMarker))) continue;
+                if (!JobWriter.DiscardRequested(staging)
+                    && !File.Exists(Path.Combine(queued, JobWriter.DiscardedMarker))) continue;
+                var result = JobWriter.Withdraw(config, id);
+                if (result == JobWriter.DiscardResult.Deleted)
+                    outcomes.Add(new(id, "deleted", "discarded queued recording"));
+            }
+        }
         foreach (var entry in Directory.EnumerateDirectories(config.Tmp))
         {
             var name = Path.GetFileName(entry);
@@ -29,9 +44,9 @@ public static class Recovery
 
             // A discard that could not delete everything at once (a file was open). The user chose
             // to delete it: delete it, before any check of the owner marker.
-            if (File.Exists(Path.Combine(entry, JobWriter.DiscardedMarker)))
+            if (JobWriter.DiscardRequested(entry))
             {
-                if (FileOps.TryDeleteDirectory(entry)) outcomes.Add(new(name, "deleted", "discarded recording"));
+                if (JobWriter.Discard(entry)) outcomes.Add(new(name, "deleted", "discarded recording"));
                 continue;
             }
             // Only folders that this app created. Never touch another writer's work.

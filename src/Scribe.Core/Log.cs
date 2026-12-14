@@ -23,7 +23,7 @@ public static class Log
         {
             try
             {
-                if (_path is not null) File.AppendAllText(_path, line);
+                if (_path is not null) Append(_path, line, DateTime.UtcNow);
             }
             catch (IOException)
             {
@@ -33,5 +33,21 @@ public static class Log
             {
             }
         }
+    }
+
+    internal static void Append(string path, string line, DateTime now)
+    {
+        var current = new FileInfo(path);
+        var previous = new FileInfo(path + ".1");
+        if (previous.Exists && previous.CreationTimeUtc <= now.AddDays(-14)) previous.Delete();
+        if (current.Exists)
+        {
+            if (current.CreationTimeUtc <= now.AddDays(-14)) current.Delete();
+            else if (current.Length >= 1_048_576 || current.CreationTimeUtc <= now.AddDays(-7))
+                // Keep log retries short. A file viewer must not stall capture.
+                FileOps.Retry(() => File.Move(path, previous.FullName, overwrite: true),
+                              _ => Thread.Yield(), attempts: 2);
+        }
+        File.AppendAllText(path, line);
     }
 }

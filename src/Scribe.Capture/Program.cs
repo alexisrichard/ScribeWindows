@@ -8,6 +8,21 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // The package runs this check with the same TOML parser as the capture app.
+        if (args.Length > 0 && args[0] == "--check-install")
+        {
+            try
+            {
+                if (args.Length is not (2 or 3)) return (int)InstallCheck.Result.Unknown;
+                return (int)InstallCheck.Check(args[1], args.Length == 3 ? args[2] : "",
+                                               ScribeConfig.ResolvePath(), DateTimeOffset.UtcNow);
+            }
+            catch (Exception)
+            {
+                return (int)InstallCheck.Result.Unknown;
+            }
+        }
+
         ApplicationConfiguration.Initialize();
 
         ScribeConfig config;
@@ -24,8 +39,8 @@ internal static class Program
         // An exception in a menu handler or a timer must not end the app with a recording open,
         // and must not hide behind a dialog that nobody reads. Log it and keep running.
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) => Log.Error($"unhandled exception on the UI thread: {e.Exception}");
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Error($"fatal exception: {e.ExceptionObject}");
+        Application.ThreadException += (_, e) => Log.Error($"unhandled exception on the UI thread: {e.Exception.GetType().Name}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Error($"fatal exception: {e.ExceptionObject.GetType().Name}");
 
         if (args.Length >= 1 && args[0] == "--self-test")
         {
@@ -44,11 +59,11 @@ internal static class Program
         using var single = new Mutex(initiallyOwned: true, @"Local\Scribe.Capture", out bool first);
         if (!first)
         {
-            MessageBox.Show("Scribe is already running. Look for its icon in the notification area.", "Scribe");
+            MessageBox.Show("Scribe or its installer is already running.", "Scribe");
             return 0;
         }
 
-        Log.Info($"Scribe {typeof(Program).Assembly.GetName().Version} started, config {ScribeConfig.ResolvePath()}");
+        Log.Info($"Scribe {typeof(Program).Assembly.GetName().Version} started");
         Application.Run(new TrayApp(config));
         Log.Info("Scribe stopped");
         return 0;

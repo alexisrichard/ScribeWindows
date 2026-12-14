@@ -47,7 +47,7 @@ internal sealed class WorkerSupervisor : IDisposable
             if (!_warnedMissing)
             {
                 _warnedMissing = true;
-                Log.Error($"pipeline not found ([tools].scribe = {command ?? "unset"}): recordings are kept but not transcribed");
+                Log.Error("pipeline not found: recordings are kept but not transcribed");
                 _notify(new("Transcription is not set up",
                     "Recordings are kept but not transcribed. Run install.ps1 again."));
             }
@@ -66,7 +66,7 @@ internal sealed class WorkerSupervisor : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error($"could not start the worker: {ex.Message}");
+            Log.Error($"could not start the worker: {ex.GetType().Name}");
         }
     }
 

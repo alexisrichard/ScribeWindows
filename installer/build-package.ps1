@@ -9,7 +9,7 @@ The package holds everything that install.ps1 needs from this repository:
   scribe_pipeline-*.whl    the pipeline
   requirements.lock        the pipeline dependencies, pinned with hashes, from pipeline/uv.lock
   config.template.toml     the configuration that install.ps1 fills in
-  install.ps1, README.txt
+  install.ps1, InstallFiles.ps1, README.txt
 Tools and models are not in the package: install.ps1 downloads them and checks each SHA-256.
 Run it on Windows with the .NET 10 SDK and uv on PATH.
 #>
@@ -41,7 +41,7 @@ try {
 finally { Pop-Location }
 
 Copy-Item (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'config.template.toml') $stage
-Copy-Item (Join-Path $PSScriptRoot 'README.txt') $stage
+Copy-Item (Join-Path $PSScriptRoot 'README.txt'), (Join-Path $PSScriptRoot 'InstallFiles.ps1') $stage
 # The starter files for the note treatment (docs/AGENT-SETUP.md, phase 4).
 Copy-Item (Join-Path $root 'vault-kit') $stage -Recurse
 

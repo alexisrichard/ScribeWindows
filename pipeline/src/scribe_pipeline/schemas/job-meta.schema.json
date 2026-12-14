@@ -83,7 +83,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "description": "One single track, or one mic track plus one sys track in either order. The worker checks this before transcription."
     },
     "language": {
       "type": "string",
@@ -96,7 +97,7 @@
         "detected",
         "default"
       ],
-      "description": "How the language pin was chosen. 'default' = the capture side only knew the configured default; this pipeline has no detector, so the default stands and the note carries language_uncertain: true (D-28). Never a silent guess."
+      "description": "Origin of the language pin. macOS can use measured detection. Windows uses a declared language or an explicit default."
     },
     "trigger_app": {
       "type": "string",
@@ -108,7 +109,7 @@
     },
     "process_name": {
       "type": "string",
-      "description": "windows only. Executable name of the captured process tree root, for example ms-teams.exe."
+      "description": "Windows capture only. Executable name of the captured process tree root."
     },
     "device_id": {
       "type": "string",

@@ -37,7 +37,12 @@ RENAME_MAX_DELAY_S = 1.0
 
 
 class ToolError(Exception):
-    """A shelled-out tool failed."""
+    """Only the diagnostic code and an optional index can enter a failure report."""
+
+    def __init__(self, message: str, *, code: str = "tool", segment: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.segment = segment
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -77,7 +82,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def rename_with_retry(src: Path, dst: Path, *, replace: bool = False) -> None:
+def rename_with_retry(src: Path, dst: Path, *, replace: bool = False, log_retries: bool = True) -> None:
     """Rename `src` to `dst`, and retry while the OS refuses with PermissionError.
 
     `replace=False` (job folders) uses os.rename: it never overwrites an
@@ -97,13 +102,14 @@ def rename_with_retry(src: Path, dst: Path, *, replace: bool = False) -> None:
         try:
             move(src, dst)
             return
-        except PermissionError as error:
+        except PermissionError:
             if attempt == RENAME_ATTEMPTS:
-                log.error("rename %s -> %s still refused after %d attempts: %s",
-                          src, dst, attempt, error)
+                if log_retries:
+                    log.error("rename still refused after %d attempts", attempt)
                 raise
-            log.warning("rename %s -> %s refused (%s); retry %d of %d in %.2fs",
-                        src, dst, error, attempt, RENAME_ATTEMPTS - 1, delay)
+            if log_retries:
+                log.warning("rename refused, retry %d of %d in %.2fs",
+                            attempt, RENAME_ATTEMPTS - 1, delay)
             time.sleep(delay)
             delay = min(delay * 2, RENAME_MAX_DELAY_S)
 
@@ -160,28 +166,26 @@ def no_window() -> dict:
 
 
 def run(cmd: list[str], timeout_s: float | None = None) -> subprocess.CompletedProcess:
-    """Run a tool, raising ToolError with its stderr on failure.
+    """Run a tool, discarding diagnostic output that can contain speech.
 
     The tools write UTF-8 (the calendar helper's JSON, ffmpeg's messages).
     The encoding is explicit: without it, Windows decodes with the ANSI code
     page, and an accented event title becomes garbage or a decode error.
     """
-    log.debug("run: %s", " ".join(cmd))
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout_s, **no_window())
     except FileNotFoundError:
-        raise ToolError(f"tool not found: {cmd[0]}") from None
-    except OSError as e:
+        raise ToolError("tool not found, check the configured executable") from None
+    except OSError:
         # Not executable, a folder, or (Windows) not a Win32 program, for
         # example a .cmd or .ps1 helper. Callers handle ToolError; a bare
         # OSError would send a job to failed/ from an optional helper.
-        raise ToolError(f"cannot run {cmd[0]}: {e}") from None
+        raise ToolError("cannot run the configured tool") from None
     except subprocess.TimeoutExpired:
-        raise ToolError(f"tool timed out after {timeout_s}s: {' '.join(cmd)}") from None
+        raise ToolError(f"tool timed out after {timeout_s}s", code="timeout") from None
     if proc.returncode != 0:
-        stderr = proc.stderr.strip()
-        raise ToolError(f"{cmd[0]} exited {proc.returncode}: {stderr[-2000:]}")
+        raise ToolError(f"tool exited with code {proc.returncode}")
     return proc
 
 
@@ -195,7 +199,7 @@ def ffprobe_duration_s(ffprobe: str, audio: Path) -> float:
     try:
         return float(proc.stdout.strip())
     except ValueError:
-        raise ToolError(f"ffprobe returned no duration for {audio}") from None
+        raise ToolError("ffprobe returned no duration") from None
 
 
 def utc_now() -> datetime:
@@ -226,7 +230,7 @@ def notify(title: str, message: str) -> None:
     macOS (development runs): osascript.
     """
     if WINDOWS:
-        log.warning("notification: %s — %s", title, message)
+        log.warning("notification handled by the tray app")
         return
     try:
         subprocess.run(
@@ -235,7 +239,7 @@ def notify(title: str, message: str) -> None:
             capture_output=True, timeout=10,
         )
     except Exception:
-        log.warning("notification failed: %s — %s", title, message)
+        log.warning("notification failed")
 
 
 def _esc(s: str) -> str:

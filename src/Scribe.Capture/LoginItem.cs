@@ -32,7 +32,7 @@ internal static class LoginItem
         }
         catch (Exception ex)
         {
-            Log.Warn($"could not register to start at login: {ex.Message}");
+            Log.Warn($"could not register to start at login: {ex.GetType().Name}");
         }
     }
 
