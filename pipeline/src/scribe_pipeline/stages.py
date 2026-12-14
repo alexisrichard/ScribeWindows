@@ -20,6 +20,7 @@ import importlib.resources
 import json
 import logging
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -28,7 +29,7 @@ import jsonschema
 from . import engines, quality
 from .config import Config
 from .jobs import Job
-from .recording import require_idle
+from .recording import JobDeferred, require_idle, run as run_audio
 from .util import (
     ToolError,
     atomic_write_json,
@@ -155,9 +156,13 @@ def transcribe(cfg: Config, job: Job) -> dict:
         role = track["role"]
         out = job.work / f"transcript-{role}.json"
         if out.exists():
-            log.info("%s: transcript-%s.json already present, skipping", job.id, role)
-            stats[role] = "cached"
-            continue
+            cached = read_json(out)
+            # Old engines only wrote the locale. Keep a compatible track even
+            # after an engine update, but never mix two language pins.
+            if cached.get("locale") == locale and cached.get("language", language) == language:
+                log.info("%s: transcript-%s.json already present, skipping", job.id, role)
+                stats[role] = "cached"
+                continue
 
         require_idle(cfg)
         result = engines.transcribe_track(
@@ -166,6 +171,9 @@ def transcribe(cfg: Config, job: Job) -> dict:
             work_prefix=job.work / f"whisper-{role}",
             duration_s=durations.get(role, 3600.0),
         )
+        if "language" not in result:
+            # SpeechAnalyzer and older adapters return only the locale.
+            atomic_write_json(out, {**result, "language": language, "locale": locale})
         stats[role] = f"{len(result['segments'])} segments in {result['elapsed_s']:.1f}s"
         log.info("%s: transcribed %s with %s (%s)", job.id, role,
                  result.get("engine", cfg.engine_name), stats[role])
@@ -181,7 +189,8 @@ def transcribe(cfg: Config, job: Job) -> dict:
         log.warning("%s: tracks were transcribed by different engines: %s",
                     job.id, ", ".join(produced_by))
 
-    return {"locale": locale, "language": language, "engine": " + ".join(produced_by),
+    return {"locale": locale, "language": language, "language_source": job.meta().get("language_source"),
+            "engine": " + ".join(produced_by),
             "tracks": stats}
 
 
@@ -246,6 +255,9 @@ def diarize(cfg: Config, job: Job) -> dict:
                  for segment in transcript["segments"]
                  for s in _split_sentences(segment)]
         turns = run_diarization(cfg, audio, spans, num_speakers)
+        require_idle(cfg)
+    except JobDeferred:
+        raise
     except MissingModel:
         log.warning("%s: speaker model missing", job.id)
         return {"skipped": "failed: speaker model missing"}
@@ -329,7 +341,7 @@ def merge(cfg: Config, job: Job) -> dict:
     # echo: true and is simply omitted from the note.
     echo_path = job.work / "echo.json"
     echoed = 0
-    if echo_path.exists():
+    if cfg.echo_enabled and echo_path.exists():
         spans = read_json(echo_path)["suppressed"]
         for sentence in merged:
             if sentence["role"] != "mic":
@@ -365,17 +377,19 @@ def suppress_echo(cfg: Config, job: Job) -> dict:
     sentences and render omits them from the note.
     """
     meta = job.meta()
-    roles = [t["role"] for t in meta["tracks"]]
-    if roles != ["mic", "sys"] and set(roles) != {"mic", "sys"}:
+    out = job.work / "echo.json"
+    out.unlink(missing_ok=True)
+    if {t["role"] for t in meta["tracks"]} != {"mic", "sys"}:
         return {"skipped": "not a dual-track job"}
     if not cfg.echo_enabled:
         return {"skipped": "disabled in config"}
 
-    out = job.work / "echo.json"
-    out.unlink(missing_ok=True)      # a failed re-run must not leave stale spans
     try:
         from .echo import detect
         result = detect(cfg, job, meta)
+        require_idle(cfg)
+    except JobDeferred:
+        raise
     except Exception:  # noqa: BLE001
         log.warning("%s: echo detection failed, transcript keeps both copies", job.id)
         return {"skipped": "failed: echo detection"}
@@ -522,13 +536,37 @@ def _engine_from_transcripts(cfg: Config, job: Job, meta: dict) -> str:
 
 # --- 7. publish --------------------------------------------------------------
 
+def _same_note(path: Path, job_id: str, language: str) -> bool:
+    """Read only the top-level scalars in the initial Scribe front matter."""
+    fields = {}
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            if stream.readline().rstrip() != "---":
+                return False
+            for line in stream:
+                if line.rstrip() in ("---", "..."):
+                    return fields.get("job_id") == job_id and fields.get("language", language) == language
+                match = re.fullmatch(r"""(["']?)(job_id|language)\1[ \t]*:[ \t]*(.*)""", line.rstrip())
+                if match:
+                    _, key, value = match.groups()
+                    if key in fields:
+                        return False
+                    if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                        value = value[1:-1]
+                    fields[key] = value
+    except UnicodeDecodeError:
+        pass
+    return False
+
+
 def publish(cfg: Config, job: Job) -> dict:
     """Note into the vault, atomically — a sync tool can watch this directory and
     must never see a partial file. Never overwrite an existing note.
 
     Idempotent across the crash window between writing the note and recording
-    the stage: an existing note carrying this job_id is adopted, not duplicated.
+    the stage: adopt a matching note and preserve any user annotations.
     """
+    meta = job.meta()
     year = job.id[:4]  # must match the archive path year (see render.py)
     note_name = (job.stage_result("render") or {})["note_name"]
     if Path(note_name).name != note_name or Path(note_name).suffix != ".md":
@@ -542,7 +580,7 @@ def publish(cfg: Config, job: Job) -> dict:
     stem, suffix = target.stem, target.suffix
     counter = 2
     while target.exists():
-        if f"job_id: {job.id}" in target.read_text(encoding="utf-8"):
+        if _same_note(target, job.id, meta["language"]):
             log.info("%s: note already published", job.id)
             return {"vault_path": target.relative_to(cfg.vault).as_posix()}
         target = target_dir / f"{stem}-{counter}{suffix}"
@@ -635,8 +673,9 @@ def _encode_mix(cfg: Config, job: Job, meta: dict, out: Path, duration_s: float)
             "-f", "opus", str(tmp),
         ]
     try:
-        run(cmd, timeout_s=3600)
+        run_audio(cmd, cfg=cfg, timeout_s=3600)
         _verify_mix_duration(cfg, tmp, duration_s)
+        require_idle(cfg)
         rename_with_retry(tmp, out, replace=True)
     finally:
         tmp.unlink(missing_ok=True)

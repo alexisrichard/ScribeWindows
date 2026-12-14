@@ -96,3 +96,18 @@ The archive is outside the vault on purpose: audio in an Obsidian vault breaks s
 
 Audio and text stay on the PC. No component sends data to a network service. The installer
 downloads tools and models once, from pinned URLs, and checks each SHA-256.
+
+## Pipeline retries and live capture
+
+`scribe resume` holds the worker lock while it moves a failed or interrupted job
+back to the inbox. It can pin a new language for every track. The worker checks
+stage results against the language, locale and echo setting before it skips work.
+A compatible track remains available after an interruption. Publication compares
+the exact job ID in the note header and preserves notes with a different language.
+
+The echo filter reads four seconds of PCM at a time. Speaker processing reads one
+second at a time and keeps the samples needed for overlapping sentences. An index
+maps exact times to speaker labels. Older intervals use the overlap rule.
+
+A new recording interrupts decoding, speaker processing and Opus encoding. The
+worker returns the job to the inbox and retries the incomplete step later.

@@ -384,8 +384,8 @@ class TestEveryRenameSiteRetries:
         state = refuse_once(lambda a, b: a.name == ".mix.opus.tmp")
         job = make_job(cfg)
         job.work.mkdir()
-        monkeypatch.setattr(stages, "run",
-                            lambda cmd, timeout_s=None: Path(cmd[-1]).write_bytes(b"opus"))
+        monkeypatch.setattr(stages, "run_audio",
+                            lambda cmd, *, cfg, timeout_s: Path(cmd[-1]).write_bytes(b"opus"))
         monkeypatch.setattr(stages, "ffprobe_duration_s", lambda *_: 60.0)
         stages._encode_mix(cfg, job, job.meta(), job.work / "mix.opus", 60.0)
         assert state["refused"] == 1
