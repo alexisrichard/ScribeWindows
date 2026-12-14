@@ -31,8 +31,33 @@ function Assert-ScribeIdle([string]$Package, [string]$Root, [string]$Vault) {
     }
 }
 
-function Get-ScribeFiles([string]$Root) {
-    # Never follow a directory junction into another folder.
+function Get-ScribePythonJunction([string]$Root, [string]$Path) {
+    # uv gives the venv a stable minor-version path pointing at a patch
+    # installation alongside it. Inventory the junction itself, never its tree.
+    $python = Join-Path $Root 'python'
+    if ($Path -ne (Join-Path $python 'cpython-3.12-windows-x86_64-none')) {
+        throw "Check the link at $Path."
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $targets = @($item.Target)
+    if ($item.LinkType -ne 'Junction' -or $targets.Count -ne 1 -or -not $targets[0]) {
+        throw "Check the Python junction at $Path."
+    }
+    $target = $targets[0].TrimEnd('\')
+    $leaf = [IO.Path]::GetFileName($target)
+    if ($leaf -notmatch '^cpython-3\.12\.[0-9]+-windows-x86_64-none$' -or
+        $target -ne (Join-Path $python $leaf)) {
+        throw "Check the Python junction target at $Path."
+    }
+    $attributes = [IO.File]::GetAttributes($target)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        -not ($attributes -band [IO.FileAttributes]::Directory)) {
+        throw "Expected a local Python installation at $target."
+    }
+    return $leaf
+}
+
+function Get-ScribeFiles([string]$Root, [hashtable]$Junctions = @{}) {
     $files = @{}
     if ([IO.File]::GetAttributes($Root) -band [IO.FileAttributes]::ReparsePoint) {
         throw "Setup does not manage a linked program folder. Check $Root."
@@ -49,15 +74,17 @@ function Get-ScribeFiles([string]$Root) {
         }
         foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
             $attributes = [IO.File]::GetAttributes($entry)
-            if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Check the link at $entry." }
-            if ($attributes -band [IO.FileAttributes]::Directory) { $pending.Push($entry) }
-            else { $files[$entry.Substring($Root.Length + 1)] = $entry }
+            $key = $entry.Substring($Root.Length + 1)
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $Junctions[$key] = Get-ScribePythonJunction $Root $entry
+            } elseif ($attributes -band [IO.FileAttributes]::Directory) { $pending.Push($entry) }
+            else { $files[$key] = $entry }
         }
     }
     return $files
 }
 
-function Read-ScribeManifest([string]$Root) {
+function Read-ScribeManifest([string]$Root, [hashtable]$Junctions = @{}) {
     $path = Join-Path $Root '.scribe-install.json'
     $files = @{}
     if (Test-Path -LiteralPath $path) {
@@ -66,6 +93,7 @@ function Read-ScribeManifest([string]$Root) {
             throw "Cannot verify the installation manifest at $path."
         }
         foreach ($entry in $manifest.files) { $files[$entry.path] = $entry.hash }
+        foreach ($link in $manifest.junctions) { $Junctions[$link.path] = $link.target }
     }
     return $files
 }
@@ -73,13 +101,18 @@ function Read-ScribeManifest([string]$Root) {
 function Get-ScribeUnmanagedFiles([string]$Root) {
     $other = @{}
     if (-not (Test-Path -LiteralPath $Root)) { return $other }
-    $managed = Read-ScribeManifest $Root
+    $knownLinks = @{}
+    $managed = Read-ScribeManifest $Root $knownLinks
     $legacy = (Test-Path -LiteralPath (Join-Path $Root 'app\ScribeCapture.exe')) -and
               (Test-Path -LiteralPath (Join-Path $Root 'venv\Scripts\scribe.exe'))
     if ($managed.Count -eq 0 -and -not $legacy -and (Get-ChildItem -LiteralPath $Root -Force)) {
         throw 'Choose an empty program folder. Setup cannot identify the files in this folder.'
     }
-    $existing = Get-ScribeFiles $Root
+    $links = @{}
+    $existing = Get-ScribeFiles $Root $links
+    foreach ($key in $links.Keys) {
+        if ($knownLinks[$key] -ne $links[$key]) { $other[$key] = $true }
+    }
     foreach ($key in $existing.Keys) {
         if (-not $managed.ContainsKey($key) -or
             (Get-FileHash -LiteralPath $existing[$key] -Algorithm SHA256).Hash -ne $managed[$key]) {
@@ -92,7 +125,11 @@ function Get-ScribeUnmanagedFiles([string]$Root) {
 }
 
 function Write-ScribeManifest([string]$Root, [hashtable]$Unmanaged) {
-    $files = Get-ScribeFiles $Root
+    $links = @{}
+    $files = Get-ScribeFiles $Root $links
+    $junctions = @(foreach ($key in $links.Keys) {
+        if (-not $Unmanaged.ContainsKey($key)) { @{ path = $key; target = $links[$key] } }
+    })
     $entries = foreach ($key in $files.Keys) {
         if (-not $Unmanaged.ContainsKey($key)) {
             @{ path = $key; hash = (Get-FileHash -LiteralPath $files[$key] -Algorithm SHA256).Hash }
@@ -101,7 +138,7 @@ function Write-ScribeManifest([string]$Root, [hashtable]$Unmanaged) {
     if (-not $entries) { throw 'No program files to register.' }
     $path = Join-Path $Root '.scribe-install.json'
     $temp = $path + '.' + [Guid]::NewGuid().ToString('N')
-    $json = @{ format = 'ScribeWindows/1'; files = @($entries) } | ConvertTo-Json -Depth 4 -Compress
+    $json = @{ format = 'ScribeWindows/1'; files = @($entries); junctions = $junctions } | ConvertTo-Json -Depth 4 -Compress
     [IO.File]::WriteAllText($temp, $json)
     if ([IO.File]::Exists($path)) {
         $backup = $temp + '.bak'
@@ -111,12 +148,21 @@ function Write-ScribeManifest([string]$Root, [hashtable]$Unmanaged) {
 }
 
 function Remove-ScribeFiles([string]$Root) {
-    $managed = Read-ScribeManifest $Root
+    $knownLinks = @{}
+    $managed = Read-ScribeManifest $Root $knownLinks
     if ($managed.Count -eq 0) {
         throw 'No installation manifest. Setup left all files in place. Check the program folder manually.'
     }
     # Only use paths from the current inventory. Preserve new files and files that changed.
-    $files = Get-ScribeFiles $Root
+    $links = @{}
+    $files = Get-ScribeFiles $Root $links
+    # Remove only a registered, unchanged junction before its target files.
+    # Directory.Delete(false) removes the junction without traversing it.
+    foreach ($key in $links.Keys) {
+        if ($knownLinks[$key] -eq $links[$key]) {
+            [IO.Directory]::Delete((Join-Path $Root $key), $false)
+        }
+    }
     $parents = @{}
     foreach ($key in $files.Keys) {
         $path = $files[$key]

@@ -38,6 +38,38 @@ try {
     if ([IO.File]::ReadAllText($extra) -ne 'keep') { throw 'Lost an unlisted file.' }
     if ([IO.File]::ReadAllText($changed) -ne 'edited') { throw 'Lost an edited file.' }
     if ([IO.File]::ReadAllText($editedAfter) -ne 'edited') { throw 'Lost a file changed after the update.' }
+    if ($env:OS -eq 'Windows_NT') {
+        # The private Python installed by uv has a minor-to-patch junction.
+        $runtime = Join-Path $root 'runtime with spaces'
+        $python = Join-Path $runtime 'python'
+        $patch = Join-Path $python 'cpython-3.12.16-windows-x86_64-none'
+        $aliasPath = Join-Path $python 'cpython-3.12-windows-x86_64-none'
+        [IO.Directory]::CreateDirectory($patch) | Out-Null
+        $exe = Join-Path $patch 'python.exe'
+        [IO.File]::WriteAllText($exe, 'private runtime')
+        New-Item -ItemType Junction -Path $aliasPath -Target $patch | Out-Null
+        try {
+            Write-ScribeManifest $runtime @{}
+            $links = @{}
+            $files = Read-ScribeManifest $runtime $links
+            if ($files.Count -ne 1 -or $links.Count -ne 1) { throw 'Incorrect Python inventory.' }
+            $exclude = Get-ScribeUnmanagedFiles $runtime
+            if ($exclude.Count) { throw 'Setup did not recognize its own Python.' }
+            Write-ScribeManifest $runtime $exclude
+            $keep = Join-Path $patch 'keep.txt'
+            [IO.File]::WriteAllText($keep, 'keep')
+            Remove-ScribeFiles $runtime
+            if ([IO.File]::Exists($exe) -or (Test-Path -LiteralPath $aliasPath) -or
+                [IO.File]::ReadAllText($keep) -ne 'keep') { throw 'Incorrect Python cleanup.' }
+        } finally {
+            if (Test-Path -LiteralPath $aliasPath) { [IO.Directory]::Delete($aliasPath, $false) }
+        }
+        $outside = Join-Path $root 'cpython-3.12.16-windows-x86_64-none'
+        [IO.Directory]::CreateDirectory($outside) | Out-Null
+        New-Item -ItemType Junction -Path $aliasPath -Target $outside | Out-Null
+        try { Assert-Refused { Get-ScribeFiles $runtime } }
+        finally { [IO.Directory]::Delete($aliasPath, $false) }
+    }
     # Substitute a local writer for curl. A bad pin must fail even before the writer runs.
     $script:attempts = 0
     function Save-ScribeDownload([string]$Url, [string]$Part) {
