@@ -45,7 +45,8 @@ Updates and removal
   Finish recording. Wait for transcription to finish. Quit Scribe before setup.
   Use a separate program folder outside the vault and the data folders.
   Run the installer again to update. It keeps the configuration.
-  After a folder or model change, review the paths listed by setup.
+  Once private Python is ready, setup checks for folder and model changes
+  before downloading the audio tools and models. Review the paths it lists.
   Add -MigrateConfig to the same command to update those generated paths.
   Setup keeps a backup of config.toml and keeps your custom settings.
 

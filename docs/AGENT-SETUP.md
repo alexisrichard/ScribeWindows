@@ -163,7 +163,8 @@ Do not work around it. Remember the package folder: phase 4 uses it.
 
 The installer writes `config.toml` in `.config\scribe\` of the user's profile. A second run keeps
 this file. The installer uses `-Vault` and `-Language` only when it creates the file.
-If setup lists paths from a previous installation or a different model, review those paths.
+Once private Python is ready, setup checks for changes before downloading audio tools
+and models. If setup lists paths from a previous folder or a different model, review them.
 After the user confirms the move or model change, repeat setup with `-MigrateConfig`.
 The installer checks required tools and models before it updates the generated values.
 It saves a copy of the previous config next to the file. Custom paths stay unchanged.

@@ -4,12 +4,17 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   dotnet:
@@ -36,7 +41,7 @@ jobs:
       - name: pytest
         working-directory: pipeline
         run: |
-          uv sync --frozen
+          uv sync --locked --python 3.12
           uv run --frozen pytest -q
 
   package-and-e2e:
@@ -68,6 +73,22 @@ jobs:
           $config = Join-Path $env:USERPROFILE '.config/scribe/config.toml'
           if (-not (Select-String -Path $config -SimpleMatch 'default_language = "en"' -Quiet)) { throw '-Language did not reach the config' }
           if (-not (Test-Path "$env:RUNNER_TEMP/pkg/vault-kit/_scribe/treatment.md")) { throw 'the vault kit is missing from the package' }
+      - name: Refuse an unapproved model change before downloading it
+        shell: powershell
+        run: |
+          $config = Join-Path $env:USERPROFILE '.config/scribe/config.toml'
+          $before = (Get-FileHash -LiteralPath $config).Hash
+          $out = Join-Path $env:RUNNER_TEMP 'preflight-out.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'preflight-err.txt'
+          $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Unattended -NoLaunch -WhisperModel large-v3-turbo' -f "$env:RUNNER_TEMP/pkg/install.ps1"
+          $check = Start-Process powershell.exe -ArgumentList $arguments -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if ($check.ExitCode -eq 0 -or !(Select-String -Path $err -SimpleMatch 'MigrateConfig' -Quiet)) {
+              throw 'The packaged installer did not request migration approval.'
+          }
+          if (Select-String -Path $out -Pattern '==> (whisper|ffmpeg|models)' -Quiet) {
+              throw 'Setup reached audio downloads before migration approval.'
+          }
+          if ($before -ne (Get-FileHash -LiteralPath $config).Hash) { throw 'Preflight changed the config.' }
       - name: transcribe a synthetic meeting
         shell: powershell   # Windows PowerShell 5.1: it has System.Speech for the test voice
         run: ./tests/e2e/transcribe-synthetic.ps1 -Vault "$env:RUNNER_TEMP/vault"
@@ -77,6 +98,20 @@ jobs:
           path: dist/ScribeWindows-*.zip
           if-no-files-found: error
           retention-days: 7
+
+  windows-checks:
+    needs: [dotnet, pipeline, package-and-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every test job to succeed
+        env:
+          PASSED: >-
+            ${{ needs.dotnet.result == 'success' &&
+                needs.pipeline.result == 'success' &&
+                needs.package-and-e2e.result == 'success' }}
+        run: test "$PASSED" = true
 
   # Only an explicit release run on a version tag can request a signing identity.
   attest-release:

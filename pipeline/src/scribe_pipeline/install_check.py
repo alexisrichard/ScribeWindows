@@ -100,19 +100,27 @@ def verify(path: Path) -> None:
             raise ConfigError(f"Missing or empty file for {key}. Check config.toml.")
 
 
-def check_install(path: Path, root: Path, model: str, *, migrate: bool = False) -> None:
+def check_install(path: Path, root: Path, model: str, *, migrate: bool = False,
+                  plan_only: bool = False) -> None:
+    """Preflight is read-only. File checks and writes belong to the final pass."""
+    if plan_only:
+        load(path)  # Validate the config without requiring any tools or models.
     original = path.read_bytes()
     text = original.decode("utf-8")
     raw = tomllib.loads(text)
     changes = _migration(raw, root, model)
     if not changes:
-        verify(path)
+        if not plan_only:
+            verify(path)
         return
     keys = ", ".join(f"{section}.{key}" for section, key in changes)
     if not migrate:
         raise ConfigError(f"Setup paths changed ({keys}). Review them and rerun with -MigrateConfig "
                           "to update only these paths, or edit config.toml manually.")
     updated = _patch(text, raw, changes)
+    if plan_only:
+        print(f"Setup will update {keys} after checking the installed files.")
+        return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         candidate = Path(stream.name)
     try:
@@ -129,14 +137,20 @@ def check_install(path: Path, root: Path, model: str, *, migrate: bool = False) 
         candidate.unlink(missing_ok=True)
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("root", type=Path)
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("--migrate", action="store_true")
+    parser.add_argument("--plan-only", action="store_true",
+                        help="Check migration approval without downloading, verifying or changing files.")
     args = parser.parse_args()
     try:
-        check_install(args.config, args.root, args.model, migrate=args.migrate)
+        check_install(args.config, args.root, args.model, migrate=args.migrate, plan_only=args.plan_only)
     except (ConfigError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"Configuration check failed. {error}\n")
+
+
+if __name__ == "__main__":
+    main()

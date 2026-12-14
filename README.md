@@ -104,11 +104,15 @@ Keep the failed job until you verify the new note and archive.
 
 The worker checks a cached mix before reuse and rebuilds it from the originals if needed.
 `scribe retention` previews expiry. Only `--apply` deletes audio. The archive year, job ID
-and UTC start in v1 metadata must agree. Scribe skips ambiguous entries for manual review.
+and UTC start in v1 metadata must agree. Older live Mac captures marked `time_source = exact`
+may start exactly one second later than the job ID. The later time determines expiry.
+Scribe skips ambiguous entries for manual review.
 
 ## Changing the installation folder or model
 
-If setup detects paths generated for another folder or model, review the listed keys.
+Once the private Python runtime is available, setup checks the existing configuration
+before installing dependencies, audio tools or models. Review any listed paths generated
+for another installation folder or model.
 To accept those changes, repeat your installation command with `-MigrateConfig`.
 Setup checks the effective files before it replaces the configuration. It keeps a uniquely
 named backup next to `config.toml` and preserves custom paths, vault and settings.
@@ -127,6 +131,11 @@ vault-kit/              starter files for the organized notes (copied into a vau
 ```
 
 ## Development
+
+[Windows CI](.github/workflows/ci.yml) runs on branch pushes, pull requests and merge
+groups. The `windows-checks` status requires the .NET tests, Python tests and package
+tests, including installation, migration refusal and synthetic transcription. Use this
+status in the branch ruleset to require all three before merging.
 
 ```powershell
 dotnet test ScribeWindows.slnx               # .NET 10 SDK

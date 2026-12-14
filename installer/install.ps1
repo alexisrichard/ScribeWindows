@@ -173,6 +173,18 @@ try {
     # --managed-python: a Python that uv downloads into the install folder, never a Python that is
     # already on the PC. Otherwise the pipeline depends on whatever the user installs or removes.
     if (-not (Test-Path $python)) { Invoke-Checked $uv @('venv', '--managed-python', '--python', '3.12', $venv) }
+
+    $modelFile = "ggml-$WhisperModel.bin"
+    $checkArgs = @($ConfigPath, $InstallDir, $modelFile)
+    if ($MigrateConfig) { $checkArgs += '--migrate' }
+    if (Test-Path -LiteralPath $ConfigPath) {
+        Step 'checking configuration changes before downloads'
+        # Use the packaged checker directly from the wheel (standard library only).
+        # A refused migration leaves the existing pipeline and models untouched.
+        $plan = 'import sys; sys.path.insert(0, sys.argv.pop(1)); from scribe_pipeline.install_check import main; main()'
+        Invoke-Checked $python (@('-I', '-c', $plan, $wheel.FullName) + $checkArgs + @('--plan-only'))
+    }
+
     Invoke-Checked $uv @('pip', 'install', '--python', $python, '--require-hashes', '-r', (Join-Path $package 'requirements.lock'))
     Invoke-Checked $uv @('pip', 'install', '--python', $python, '--no-deps', '--reinstall', $wheel.FullName)
 
@@ -184,7 +196,6 @@ try {
     Expand-Tool 'ffmpeg' 'ffmpeg.exe' (Join-Path $InstallDir 'bin\ffmpeg')
 
     Step 'models'
-    $modelFile = "ggml-$WhisperModel.bin"
     Get-Verified $WhisperModel (Join-Path $InstallDir "models\$modelFile")
     Get-Verified 'vad' (Join-Path $InstallDir 'models\ggml-silero-v5.1.2.bin')
     Get-Verified 'titanet' (Join-Path $InstallDir 'models\nemo_en_titanet_small.onnx')
@@ -211,9 +222,7 @@ try {
     }
 
     Step 'checking configured tools and models'
-    $checkArgs = @('-I', '-m', 'scribe_pipeline.install_check', $ConfigPath, $InstallDir, $modelFile)
-    if ($MigrateConfig) { $checkArgs += '--migrate' }
-    Invoke-Checked $python $checkArgs
+    Invoke-Checked $python (@('-I', '-m', 'scribe_pipeline.install_check') + $checkArgs)
     Step 'checking the pipeline'
     Invoke-Checked (Join-Path $venv 'Scripts\scribe.exe') @('status')
 

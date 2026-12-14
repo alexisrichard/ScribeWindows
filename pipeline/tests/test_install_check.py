@@ -86,3 +86,30 @@ def test_broken_install_preserves_config(tmp_path, relative):
         check_install(path, root, MODELS[0], migrate=True)
     assert path.read_bytes() == original
     assert not list(tmp_path.glob("*.bak"))
+
+
+@pytest.mark.parametrize("move", [True, False])
+def test_preflight_checks_approval_before_any_download(tmp_path, move, capsys):
+    root = tmp_path / "new location"
+    path = write_config(tmp_path, tmp_path / "old" if move else root, MODELS[1])
+    original = path.read_bytes()
+    with pytest.raises(ConfigError, match="whisper.model.*MigrateConfig"):
+        check_install(path, root, MODELS[0], plan_only=True)
+    check_install(path, root, MODELS[0], migrate=True, plan_only=True)
+    assert ("tools.scribe" in capsys.readouterr().out) == move
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+    with pytest.raises(ConfigError, match="Missing or empty"):
+        check_install(path, root, MODELS[0], migrate=True)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_preflight_accepts_repair_and_rejects_malformed_config(tmp_path):
+    path = write_config(tmp_path, tmp_path, MODELS[0])
+    check_install(path, tmp_path, MODELS[0], plan_only=True)
+    with pytest.raises(ConfigError, match="Missing or empty"):
+        check_install(path, tmp_path, MODELS[0])
+    path.write_text("[tools", encoding="utf-8")
+    with pytest.raises(tomllib.TOMLDecodeError):
+        check_install(path, tmp_path, MODELS[0], plan_only=True)
