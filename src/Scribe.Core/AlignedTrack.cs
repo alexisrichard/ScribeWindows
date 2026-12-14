@@ -92,8 +92,7 @@ public sealed class AlignedTrack : IDisposable
         try
         {
             _writer.WriteSilence(_aligner.PadTo(stopHns));
-            // Both tracks end at the same stop. After a microphone failure the stop is the end of
-            // the microphone track, and the other track can be past it.
+            // Both tracks end at the same stop on the shared clock.
             _writer.TruncateTo(_aligner.CutTo(stopHns));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

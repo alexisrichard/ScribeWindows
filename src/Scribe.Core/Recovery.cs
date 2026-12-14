@@ -17,7 +17,8 @@ public static class Recovery
     public sealed record Outcome(string JobId, string Action, string? Detail = null);
 
     public static List<Outcome> RecoverOrphans(ScribeConfig config, DateTimeOffset now,
-                                               string? activeStaging = null)
+                                               string? activeStaging = null,
+                                               IReadOnlySet<string>? candidates = null)
     {
         var outcomes = new List<Outcome>();
         if (!Directory.Exists(config.Tmp)) return outcomes;
@@ -39,6 +40,7 @@ public static class Recovery
         foreach (var entry in Directory.EnumerateDirectories(config.Tmp))
         {
             var name = Path.GetFileName(entry);
+            if (candidates is not null && !candidates.Contains(name)) continue;
             if (activeStaging is not null
                 && Path.GetFullPath(entry) == Path.GetFullPath(activeStaging)) continue;
 
@@ -94,7 +96,11 @@ public static class Recovery
             return new(jobId, "left", $"no primary track but holds {string.Join(", ", leftovers)}: left in .tmp/ for a human");
         }
 
-        var modified = new DateTimeOffset(File.GetLastWriteTimeUtc(primary), TimeSpan.Zero);
+        // Only a known set of quiet tracks can authorize an automatic discard.
+        var files = Directory.GetFiles(entry, "*.wav");
+        if (files.Any(path => path != primary && (micOnly || path != sysPath)))
+            return new(jobId, "left", "unexpected tracks in .tmp/");
+        var modified = new DateTimeOffset(files.Max(File.GetLastWriteTimeUtc), TimeSpan.Zero);
         if (now - modified < QuietBeforeRecovery)
             return new(jobId, "skipped", "written recently");
 
@@ -102,16 +108,34 @@ public static class Recovery
         // meeting must not delete it. The times below are for meta.json only.
         var audio = WavWriter.ReadInfo(primary);
         double seconds = audio.Frames / (double)audio.SampleRate;
+        bool partial = false;
+        if (!micOnly && files.Contains(sysPath))
+        {
+            try
+            {
+                var other = WavWriter.ReadInfo(sysPath);
+                double meetingSeconds = other.Frames / (double)other.SampleRate;
+                partial = Math.Min(seconds, meetingSeconds) < config.MinDurationS;
+                seconds = Math.Max(seconds, meetingSeconds);
+            }
+            catch (InvalidDataException) when (seconds >= config.MinDurationS)
+            {
+                // Preserve the damaged file separately below.
+            }
+        }
         if (seconds < config.MinDurationS)
         {
-            FileOps.TryDeleteDirectory(entry);
+            if (!FileOps.TryDeleteDirectory(entry))
+                return new(jobId, "left", "could not remove a short recording");
             return new(jobId, "discarded", $"{seconds:0.0} s of audio, shorter than min_duration_s");
         }
         var started = JobId.TryParseStart(jobId) ?? modified - TimeSpan.FromSeconds(seconds);
-        var ended = modified >= started ? modified : started + TimeSpan.FromSeconds(seconds);
+        var ended = started + TimeSpan.FromSeconds(seconds);
 
         // Read the format from the files: the meta of a recovered job describes what is on disk.
         var notes = new List<string> { "finalized after an app crash" };
+        if (partial) notes.Add("one track is shorter than the minimum duration");
+        if (!micOnly && !files.Contains(sysPath)) notes.Add("the meeting track is missing");
         var tracks = new List<TrackResult>();
         var primaryInfo = WavWriter.RepairHeader(primary);
         tracks.Add(new(primary, micOnly ? Roles.Single : Roles.Mic, primaryInfo.SampleRate,
@@ -131,7 +155,7 @@ public static class Recovery
                 // job folders in .tmp/, for a human, and never into the job. The job continues
                 // with the microphone alone, which Finalize turns into role "single".
                 var kept = Path.Combine(config.Tmp, $"{jobId}.sys.damaged.wav");
-                File.Move(sysPath, kept);
+                FileOps.Retry(() => File.Move(sysPath, kept), Thread.Sleep);
                 notes.Add($"sys.wav was damaged and left out ({ex.Message}); kept as {Path.GetFileName(kept)}");
             }
         }
@@ -143,7 +167,7 @@ public static class Recovery
                            language: JobLanguage.Default(config),
                            // Times come from the file system, not from observation. Say so.
                            timeSource: "derived-from-mtime");
-        return new(jobId, "recovered");
+        return new(jobId, "recovered", notes.Count > 1 ? "Check the incomplete track in the recording." : null);
     }
 
     /// <summary>True when meta.json parses and every track it lists exists with the listed SHA-256.</summary>

@@ -89,6 +89,11 @@ jobs:
               throw 'Setup reached audio downloads before migration approval.'
           }
           if ($before -ne (Get-FileHash -LiteralPath $config).Hash) { throw 'Preflight changed the config.' }
+      - name: Upgrade the existing installation before transcription
+        shell: powershell
+        run: |
+          & "$env:RUNNER_TEMP/pkg/install.ps1" -Unattended -NoLaunch -WhisperModel tiny
+          if (Test-Path "$env:LOCALAPPDATA/Scribe/.scribe-update") { throw 'Pending update after success.' }
       - name: transcribe a synthetic meeting
         shell: powershell   # Windows PowerShell 5.1: it has System.Speech for the test voice
         run: ./tests/e2e/transcribe-synthetic.ps1 -Vault "$env:RUNNER_TEMP/vault"

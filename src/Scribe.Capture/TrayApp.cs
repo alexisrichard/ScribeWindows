@@ -63,6 +63,8 @@ internal sealed class TrayApp : ApplicationContext
     private void BuildMenu()
     {
         _menu.Items.Clear();
+        if (_recorder.IsSaving)
+            _menu.Items.Add(new ToolStripMenuItem("Saving recordings…") { Enabled = false });
         if (_recorder.IsStarting)
         {
             string status = _recorder.IsCancelling ? "Stopping" : "Starting";
@@ -124,7 +126,7 @@ internal sealed class TrayApp : ApplicationContext
     private void UpdateState()
     {
         bool recording = _recorder.IsRecording;
-        if (!recording && _quitWhenIdle)
+        if (!recording && !_recorder.IsSaving && _quitWhenIdle)
         {
             _quitWhenIdle = false;
             ExitThread();
@@ -135,7 +137,7 @@ internal sealed class TrayApp : ApplicationContext
         var language = LanguageChoice.DisplayName(_recorder.Language);
         string? pending = _recorder.IsCancelling ? "Stopping" : _recorder.IsStarting ? "Starting" : null;
         var text = recording ? $"Scribe: {pending ?? "RECORDING"} ({_recorder.ModeLabel}, {language})"
-                             : $"Scribe: not recording ({language})";
+                             : _recorder.IsSaving ? "Scribe: saving" : $"Scribe: not recording ({language})";
         _icon.Text = text.Length > 127 ? text[..127] : text;
         if (recording) _indicator.ShowFrom(_recorder.Since!.Value, pending);
         else _indicator.Hide();
@@ -174,15 +176,11 @@ internal sealed class TrayApp : ApplicationContext
             var answer = MessageBox.Show(prompt, "Scribe",
                                          MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (answer != DialogResult.OK) return;
-            if (_recorder.IsStarting)
-            {
-                _quitWhenIdle = true;
-                _recorder.Stop("you quit Scribe");
-                return;
-            }
-            _recorder.Stop("you quit Scribe");
         }
-        ExitThread();
+        _recorder.IsClosing = true;
+        _quitWhenIdle = true;
+        if (_recorder.IsRecording) _recorder.Stop("you quit Scribe");
+        else UpdateState();
     }
 
     protected override void Dispose(bool disposing)

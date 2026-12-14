@@ -111,3 +111,20 @@ maps exact times to speaker labels. Older intervals use the overlap rule.
 
 A new recording interrupts decoding, speaker processing and Opus encoding. The
 worker returns the job to the inbox and retries the incomplete step later.
+
+## Inbox and archive checks
+
+The worker reads one sorted batch at a time. It checks capture, metadata and discard requests before each claim.
+After each batch it scans again for new jobs.
+
+Before it removes a completed job, the worker verifies the archived mix, transcript and metadata against their SHA-256 values.
+It keeps the originals after an archive failure. It retries on the next pass.
+The tray app and `scribe status` show the warning. Only `retention --apply` records intentional expiry of the matching mix.
+
+## Update recovery
+
+Setup compares the extracted executable, wheel, dependency list and template with `payload.json`.
+Use the [release verification procedure](RELEASE.md) to check the source of the ZIP.
+Setup prepares the app, tools, models and virtual environment under `.scribe-update`.
+It keeps the private Python path stable. It restores the previous folders, manifest and config if startup checks fail.
+After an interruption, run setup again with the same configuration path to complete recovery.

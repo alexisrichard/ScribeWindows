@@ -19,6 +19,7 @@ internal sealed class WorkerSupervisor : IDisposable
     private readonly Timer _timer = new() { Interval = 10 * 60 * 1000 };
     private Process? _running;
     private bool _warnedMissing;
+    private bool _warnedArchive;
 
     public WorkerSupervisor(ScribeConfig config, Func<bool> isRecording, Action<UserNotice> notify)
     {
@@ -36,6 +37,10 @@ internal sealed class WorkerSupervisor : IDisposable
 
     public void Kick()
     {
+        bool pending = File.Exists(Path.Combine(_config.StateDir, "archive-check-pending"));
+        if (pending && !_warnedArchive)
+            _notify(new("Archive needs attention", "Check the archive. Scribe kept the local recordings."));
+        _warnedArchive = pending;
         if (_isRecording()) return;
         if (_running is { HasExited: false }) return;
         _running?.Dispose();

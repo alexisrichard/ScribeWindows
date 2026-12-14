@@ -75,7 +75,7 @@ function Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 function Expand-Tool([string]$Name, [string]$Exe, [string]$Target) {
     # Reuse a tool only when the package pin and the local inventory still match.
     $stamp = Join-Path $Target '.source'
-    if (Test-ScribeToolCache $InstallDir $Target $Exe $Downloads[$Name] $unmanaged) {
+    if (Test-ScribeToolCache $programDir $Target $Exe $Downloads[$Name] $unmanaged) {
         Write-Host "    $Exe is already installed"
         return
     }
@@ -130,8 +130,13 @@ if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir)) { throw 'Choose a dedic
 $guard = Enter-ScribeInstall
 $downloadDir = $null
 $inventoryPending = $false
+$updating = $false
+$programDir = $InstallDir
 try {
+    Assert-ScribePayload $package
     Assert-ScribeIdle $package $InstallDir $Vault
+    # A previous setup may have stopped between two directory moves.
+    Complete-ScribeUpdate $InstallDir $ConfigPath
     if ($Uninstall) {
         Step 'removing the files in the Scribe manifest'
         Remove-ScribeFiles $InstallDir
@@ -160,15 +165,20 @@ try {
     $unmanaged = Get-ScribeUnmanagedFiles $InstallDir
     $downloadDir = Join-Path ([IO.Path]::GetTempPath()) ("scribe-install-" + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($downloadDir) | Out-Null
-    $inventoryPending = $true
+    if ([IO.File]::Exists((Join-Path $InstallDir 'app\ScribeCapture.exe'))) {
+        $programDir = New-ScribeUpdate $InstallDir
+        $updating = $true
+    } else {
+        $inventoryPending = $true
+    }
     Step 'uv (Python manager)'
-    Expand-Tool 'uv' 'uv.exe' (Join-Path $InstallDir 'bin\uv')
-    $uv = Join-Path $InstallDir 'bin\uv\uv.exe'
+    Expand-Tool 'uv' 'uv.exe' (Join-Path $programDir 'bin\uv')
+    $uv = Join-Path $programDir 'bin\uv\uv.exe'
 
     Step 'pipeline (private Python 3.12, locked dependencies)'
     $env:UV_PYTHON_INSTALL_DIR = Join-Path $InstallDir 'python'
     $env:UV_CACHE_DIR = Join-Path $downloadDir 'uv-cache'
-    $venv = Join-Path $InstallDir 'venv'
+    $venv = Join-Path $programDir 'venv'
     $python = Join-Path $venv 'Scripts\python.exe'
     # --managed-python: a Python that uv downloads into the install folder, never a Python that is
     # already on the PC. Otherwise the pipeline depends on whatever the user installs or removes.
@@ -190,15 +200,35 @@ try {
 
     Step 'whisper.cpp'
     $whisperName = if ($Cuda) { 'whisper_cuda' } else { 'whisper' }
-    Expand-Tool $whisperName 'whisper-cli.exe' (Join-Path $InstallDir 'bin\whisper')
+    Expand-Tool $whisperName 'whisper-cli.exe' (Join-Path $programDir 'bin\whisper')
 
     Step 'ffmpeg'
-    Expand-Tool 'ffmpeg' 'ffmpeg.exe' (Join-Path $InstallDir 'bin\ffmpeg')
+    Expand-Tool 'ffmpeg' 'ffmpeg.exe' (Join-Path $programDir 'bin\ffmpeg')
 
     Step 'models'
-    Get-Verified $WhisperModel (Join-Path $InstallDir "models\$modelFile")
-    Get-Verified 'vad' (Join-Path $InstallDir 'models\ggml-silero-v5.1.2.bin')
-    Get-Verified 'titanet' (Join-Path $InstallDir 'models\nemo_en_titanet_small.onnx')
+    Get-Verified $WhisperModel (Join-Path $programDir "models\$modelFile")
+    Get-Verified 'vad' (Join-Path $programDir 'models\ggml-silero-v5.1.2.bin')
+    Get-Verified 'titanet' (Join-Path $programDir 'models\nemo_en_titanet_small.onnx')
+
+    Step 'capture app'
+    $app = Join-Path $programDir 'app\ScribeCapture.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path $app) | Out-Null
+    Copy-Item (Join-Path $package 'ScribeCapture.exe') $app -Force
+    if ((Get-FileHash -LiteralPath $app).Hash -ne (Get-FileHash -LiteralPath (Join-Path $package 'ScribeCapture.exe')).Hash) {
+        throw 'The installed application does not match the package.'
+    }
+    if ($updating) {
+        Invoke-Checked $python @('-I', '-c', 'import scribe_pipeline.cli, sherpa_onnx')
+        Assert-ScribeIdle (Join-Path $programDir 'app') $InstallDir $Vault
+        Switch-ScribeUpdate $InstallDir $ConfigPath
+        $programDir = $InstallDir
+        $app = Join-Path $InstallDir 'app\ScribeCapture.exe'
+        $uv = Join-Path $InstallDir 'bin\uv\uv.exe'
+        $venv = Join-Path $InstallDir 'venv'
+        $python = Join-Path $venv 'Scripts\python.exe'
+        # Rewrite the console launcher with the final absolute interpreter path.
+        Invoke-Checked $uv @('pip', 'install', '--python', $python, '--no-deps', '--reinstall', $wheel.FullName)
+    }
 
     Step 'configuration'
     if (Test-Path $ConfigPath) {
@@ -218,6 +248,7 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path $ConfigPath) | Out-Null
         # UTF-8 without a byte order mark: TOML parsers can refuse a BOM.
         [IO.File]::WriteAllText($ConfigPath, $text, (New-Object Text.UTF8Encoding $false))
+        if ($updating) { [IO.File]::WriteAllText((Join-Path $InstallDir '.scribe-update\created-config'), '') }
         Write-Host "    wrote $ConfigPath"
     }
 
@@ -226,10 +257,7 @@ try {
     Step 'checking the pipeline'
     Invoke-Checked (Join-Path $venv 'Scripts\scribe.exe') @('status')
 
-    Step 'capture app'
-    $app = Join-Path $InstallDir 'app\ScribeCapture.exe'
-    New-Item -ItemType Directory -Force -Path (Split-Path $app) | Out-Null
-    Copy-Item (Join-Path $package 'ScribeCapture.exe') $app -Force
+    Assert-ScribeIdle (Join-Path $InstallDir 'app') $InstallDir $Vault
     $inventoryPending = $false
     Write-ScribeManifest $InstallDir $unmanaged
     $shell = New-Object -ComObject WScript.Shell
@@ -238,23 +266,45 @@ try {
     $link.Description = 'Scribe meeting capture'
     $link.Save()
     Write-Host "    Start menu: Scribe"
-
-} finally {
-    # If a download fails, keep the inventory so the next run can resume.
-    if ($inventoryPending -and [IO.Directory]::Exists($InstallDir)) {
-        try { Write-ScribeManifest $InstallDir $unmanaged }
-        catch { Write-Warning "Could not register the partial installation. $($_.Exception.Message)" }
+    if (-not $NoLaunch) {
+        # The app takes the capture mutex at startup. Keep the previous
+        # files until Windows starts the new process.
+        Step 'starting Scribe'
+        $guard.ReleaseMutex()
+        $guard.Dispose()
+        $guard = $null
+        $process = Start-Process -FilePath $app -PassThru
+        if ($process.WaitForExit(1500)) { throw 'Scribe closed during startup.' }
+        Write-Host '    Look for the grey ring in the notification area (it can be in the ^ overflow).'
     }
-    $guard.ReleaseMutex()
-    $guard.Dispose()
-    if ($downloadDir) { Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($updating) {
+        Complete-ScribeUpdate $InstallDir $ConfigPath -Commit
+        $updating = $false
+    }
+} finally {
+    try {
+        if ($updating) {
+            if (-not $guard) {
+                # Never replace files under a running capture or worker.
+                $guard = Enter-ScribeInstall
+                Assert-ScribeIdle $package $InstallDir $Vault
+            }
+            Complete-ScribeUpdate $InstallDir $ConfigPath
+        }
+        # Keep an inventory of an incomplete first install.
+        if ($inventoryPending -and [IO.Directory]::Exists($InstallDir)) {
+            try { Write-ScribeManifest $InstallDir $unmanaged }
+            catch { Write-Warning "Could not register the partial installation. $($_.Exception.Message)" }
+        }
+    } finally {
+        if ($guard) {
+            $guard.ReleaseMutex()
+            $guard.Dispose()
+        }
+        if ($downloadDir) { Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
-if (-not $NoLaunch) {
-    Step 'starting Scribe'
-    Start-Process $app
-    Write-Host '    Look for the grey ring in the notification area (it can be in the ^ overflow).'
-}
 Write-Host ''
 Write-Host 'Scribe is installed. Test the capture before the first real meeting:' -ForegroundColor Green
 Write-Host "    & '$app' --self-test in-person 10"

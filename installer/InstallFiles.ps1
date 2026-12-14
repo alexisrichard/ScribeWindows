@@ -237,3 +237,106 @@ function Test-ScribeToolCache([string]$Root, [string]$Target, [string]$Exe, $Ite
     }
     return $true
 }
+
+# The release ZIP has its own provenance check. Check the extracted payload
+# before running the packaged executable or installing the wheel.
+function Assert-ScribePayload([string]$Package) {
+    $manifest = Join-Path $Package 'payload.json'
+    $hashes = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+    $wheels = @(Get-ChildItem -LiteralPath $Package -Filter 'scribe_pipeline-*.whl' -File)
+    if ($wheels.Count -ne 1) { throw 'Expected one Scribe pipeline wheel.' }
+    foreach ($name in 'ScribeCapture.exe', 'requirements.lock', 'config.template.toml', $wheels[0].Name) {
+        $hash = $hashes.PSObject.Properties[$name].Value
+        if ($hash -notmatch '^[a-f0-9]{64}$' -or
+            (Get-FileHash -LiteralPath (Join-Path $Package $name) -Algorithm SHA256).Hash -ne $hash) {
+            throw "Package check failed for $name. Extract the package again."
+        }
+    }
+}
+
+# Keep the private Python at its stable base path. The Python launcher
+# records this path in pyvenv.cfg. Only the virtual environment changes.
+function New-ScribeUpdate([string]$Root) {
+    $work = Join-Path $Root '.scribe-update'
+    if (Test-Path -LiteralPath $work) { throw "Unfinished update at $work." }
+    $stage = Join-Path $work 'candidate'
+    $old = Join-Path $work 'previous'
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    [IO.Directory]::CreateDirectory($old) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $work 'owner'), 'ScribeWindows/1')
+    try {
+        # The inventory rejects unexpected links. It includes local additions.
+        $files = Get-ScribeFiles $Root
+        foreach ($key in $files.Keys) {
+            if ($key -match '^python[\\/]') { continue }
+            $copy = Join-Path $stage $key
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy)) | Out-Null
+            [IO.File]::Copy($files[$key], $copy)
+        }
+        foreach ($name in 'app', 'bin', 'venv', 'models') {
+            [IO.Directory]::CreateDirectory((Join-Path $stage $name)) | Out-Null
+        }
+        $manifest = Join-Path $Root '.scribe-install.json'
+        if ([IO.File]::Exists($manifest)) {
+            [IO.File]::Copy($manifest, (Join-Path $stage '.scribe-install.json'))
+        }
+        return $stage
+    } catch {
+        Remove-Item -LiteralPath $work -Recurse -Force
+        throw
+    }
+}
+
+function Switch-ScribeUpdate([string]$Root, [string]$Config) {
+    $work = Join-Path $Root '.scribe-update'
+    $stage = Join-Path $work 'candidate'
+    $old = Join-Path $work 'previous'
+    if ([IO.File]::Exists($Config)) { [IO.File]::Copy($Config, (Join-Path $old 'config.toml')) }
+    $manifest = Join-Path $Root '.scribe-install.json'
+    if ([IO.File]::Exists($manifest)) { [IO.File]::Copy($manifest, (Join-Path $old 'manifest')) }
+    [IO.File]::WriteAllText((Join-Path $work 'switching'), $Config)
+    foreach ($name in 'bin', 'venv', 'models', 'app') {
+        $live = Join-Path $Root $name
+        if ([IO.Directory]::Exists($live)) {
+            [IO.Directory]::Move($live, (Join-Path $old $name))
+        } else {
+            [IO.File]::WriteAllText((Join-Path $old "$name.absent"), '')
+        }
+        [IO.Directory]::Move((Join-Path $stage $name), $live)
+    }
+}
+
+function Complete-ScribeUpdate([string]$Root, [string]$Config, [switch]$Commit) {
+    $work = Join-Path $Root '.scribe-update'
+    if (-not (Test-Path -LiteralPath $work)) { return }
+    if (([IO.File]::GetAttributes($work) -band [IO.FileAttributes]::ReparsePoint) -or
+        [IO.File]::ReadAllText((Join-Path $work 'owner')) -ne 'ScribeWindows/1') {
+        throw "Cannot identify the update folder at $work."
+    }
+    $old = Join-Path $work 'previous'
+    $stage = Join-Path $work 'candidate'
+    $switching = Join-Path $work 'switching'
+    if ([IO.File]::Exists($switching)) {
+        if ([IO.File]::ReadAllText($switching) -ne $Config) { throw 'Use the original config path to recover setup.' }
+        if (-not $Commit) {
+            Write-Warning 'Restoring the previous Scribe installation.'
+            foreach ($name in 'app', 'models', 'venv', 'bin') {
+                $saved = Join-Path $old $name
+                $live = Join-Path $Root $name
+                if ([IO.Directory]::Exists($saved) -or [IO.File]::Exists((Join-Path $old "$name.absent"))) {
+                    if ([IO.Directory]::Exists($live)) { [IO.Directory]::Move($live, (Join-Path $stage $name)) }
+                    if ([IO.Directory]::Exists($saved)) { [IO.Directory]::Move($saved, $live) }
+                }
+            }
+            $manifest = Join-Path $Root '.scribe-install.json'
+            $savedManifest = Join-Path $old 'manifest'
+            if ([IO.File]::Exists($savedManifest)) { [IO.File]::Copy($savedManifest, $manifest, $true) }
+            else { [IO.File]::Delete($manifest) }
+            $savedConfig = Join-Path $old 'config.toml'
+            if ([IO.File]::Exists($savedConfig)) { [IO.File]::Copy($savedConfig, $Config, $true) }
+            elseif ([IO.File]::Exists((Join-Path $work 'created-config'))) { [IO.File]::Delete($Config) }
+        }
+        [IO.File]::Delete($switching)
+    }
+    Remove-Item -LiteralPath $work -Recurse -Force
+}

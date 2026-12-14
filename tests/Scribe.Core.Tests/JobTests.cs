@@ -262,6 +262,7 @@ public class RecoveryTests
         using var sandbox = new Sandbox();
         var staging = Orphan(sandbox, TimeSpan.FromSeconds(31), TrackFiles.Mic);
         File.WriteAllBytes(Path.Combine(staging, TrackFiles.Sys), []);
+        Age(Path.Combine(staging, TrackFiles.Sys), TimeSpan.FromMinutes(5));
         var jobId = Path.GetFileName(staging);
 
         var outcome = Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow));
@@ -360,6 +361,60 @@ public class RecoveryTests
         var outcome = Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow));
 
         Assert.Equal("recovered", outcome.Action);
+    }
+
+    [Theory]
+    [InlineData(5, 65)]
+    [InlineData(65, 5)]
+    [InlineData(5, 30)]
+    [InlineData(65, 65)]
+    [InlineData(5, 5)]
+    public void Recovery_uses_the_longest_quiet_track(int mic, int meeting)
+    {
+        using var sandbox = new Sandbox();
+        var staging = Orphan(sandbox, TimeSpan.FromSeconds(mic), TrackFiles.Mic);
+        var sys = Path.Combine(staging, TrackFiles.Sys);
+        Sandbox.WriteTone(sys, meeting * 16_000, rate: 16_000);
+        Recovery.Outcome Recover() => Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow));
+        Assert.Equal("skipped", Recover().Action);
+        Age(sys, TimeSpan.FromMinutes(5));
+        if (Math.Max(mic, meeting) < sandbox.Config.MinDurationS)
+        {
+            Assert.Equal("discarded", Recover().Action);
+            return;
+        }
+        Assert.Equal("recovered", Recover().Action);
+        var folder = Assert.Single(Directory.GetDirectories(sandbox.Config.Inbox));
+        Assert.Equal(meeting * 16_000, WavWriter.ReadInfo(Path.Combine(folder, TrackFiles.Sys)).Frames);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "meta.json")));
+        var meta = doc.RootElement;
+        Assert.Equal(2, meta.GetProperty("tracks").GetArrayLength());
+        Assert.Equal(TimeSpan.FromSeconds(Math.Max(mic, meeting)),
+            meta.GetProperty("ended_at").GetDateTimeOffset() - meta.GetProperty("started_at").GetDateTimeOffset());
+    }
+
+    [Fact]
+    public void Unknown_duration_cannot_authorize_deletion()
+    {
+        using var sandbox = new Sandbox();
+        var staging = Orphan(sandbox, TimeSpan.FromSeconds(5), TrackFiles.Mic);
+        var sys = Path.Combine(staging, TrackFiles.Sys);
+        File.WriteAllBytes(sys, [1, 2, 3]);
+        Age(sys, TimeSpan.FromMinutes(5));
+        Assert.Equal("failed", Assert.Single(Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow)).Action);
+        Assert.True(File.Exists(sys));
+    }
+
+    [Fact]
+    public void A_new_recording_is_excluded_from_an_earlier_recovery_pass()
+    {
+        using var sandbox = new Sandbox();
+        var old = Orphan(sandbox, TimeSpan.FromSeconds(31), TrackFiles.Single);
+        var candidates = new HashSet<string> { Path.GetFileName(old) };
+        var current = Orphan(sandbox, TimeSpan.FromSeconds(5), TrackFiles.Mic);
+        var results = Recovery.RecoverOrphans(sandbox.Config, DateTimeOffset.UtcNow, candidates: candidates);
+        Assert.Equal(Path.GetFileName(old), Assert.Single(results).JobId);
+        Assert.True(File.Exists(Path.Combine(current, TrackFiles.Mic)));
     }
 
     [Fact]

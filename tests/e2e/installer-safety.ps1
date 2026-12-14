@@ -118,6 +118,51 @@ try {
     if (Test-ScribeToolCache $root $tool 'example.exe' $Downloads.model @{}) {
         throw 'Incomplete tool was reused.'
     }
+    # Verify both the extracted files and the one-wheel contract.
+    $package = Join-Path $root 'package'
+    [IO.Directory]::CreateDirectory($package) | Out-Null
+    $payloadHashes = @{}
+    foreach ($name in 'ScribeCapture.exe', 'config.template.toml', 'requirements.lock', 'scribe_pipeline-fixture.whl') {
+        $path = Join-Path $package $name
+        [IO.File]::WriteAllText($path, $name)
+        $payloadHashes[$name] = (Get-FileHash -LiteralPath $path).Hash
+    }
+    [IO.File]::WriteAllText((Join-Path $package 'payload.json'), ($payloadHashes | ConvertTo-Json))
+    Assert-ScribePayload $package
+    [IO.File]::WriteAllText($path, 'incomplete')
+    Assert-Refused { Assert-ScribePayload $package }
+
+    $upgrade = Join-Path $root 'upgrade with spaces'
+    $config = Join-Path $root 'settings.toml'
+    $active = Join-Path $upgrade 'app/ScribeCapture.exe'
+    $local = Join-Path $upgrade 'app/keep.txt'
+    [IO.Directory]::CreateDirectory((Join-Path $upgrade 'app')) | Out-Null
+    [IO.File]::WriteAllText($active, 'previous')
+    [IO.File]::WriteAllText($config, 'previous config')
+    Write-ScribeManifest $upgrade @{}
+    [IO.File]::WriteAllText($local, 'keep')
+    foreach ($step in 'prepare', 'partial', 'validate', 'commit') {
+        $stage = New-ScribeUpdate $upgrade
+        [IO.File]::WriteAllText((Join-Path $stage 'app/ScribeCapture.exe'), 'candidate')
+        if ([IO.File]::ReadAllText($active) -ne 'previous') { throw 'Changed the app before activation.' }
+        if ($step -eq 'partial') {
+            [IO.Directory]::Delete((Join-Path $stage 'app'), $true)
+            Assert-Refused { Switch-ScribeUpdate $upgrade $config }
+        } elseif ($step -ne 'prepare') {
+            Switch-ScribeUpdate $upgrade $config
+            [IO.File]::WriteAllText($config, 'candidate config')
+            Write-ScribeManifest $upgrade @{ (Join-Path 'app' 'keep.txt') = $true }
+        }
+        Complete-ScribeUpdate $upgrade $config -Commit:($step -eq 'commit')
+        $expected = if ($step -eq 'commit') { 'candidate' } else { 'previous' }
+        if ([IO.File]::ReadAllText($active) -ne $expected -or
+            [IO.File]::ReadAllText($config) -ne "$expected config" -or
+            [IO.File]::ReadAllText($local) -ne 'keep') { throw "Incorrect recovery at $step." }
+        $installed = Read-ScribeManifest $upgrade
+        if ($installed[(Join-Path 'app' 'ScribeCapture.exe')] -ne (Get-FileHash -LiteralPath $active).Hash) {
+            throw 'The previous manifest was lost.'
+        }
+    }
     $guard = Enter-ScribeInstall
     try { Assert-Refused { Enter-ScribeInstall } }
     finally { $guard.ReleaseMutex(); $guard.Dispose() }

@@ -55,6 +55,8 @@ records the microphone only and writes the reason into the job notes.
 The watchdog uses a monotonic clock: a wall clock that steps (sleep, a time correction) gives no
 false stall.
 
+- Estimate remaining time from free space on the recording volume and the rate of all open tracks.
+  Allow 64 MiB for finalization. Warn once at ten minutes and once at two minutes.
 - No new microphone frames for 20 s (device removed) → finalize the job and notify.
 - An error on the microphone stream (disk full, device error, a gap) → finalize what is on disk.
   The stop always closes the files and makes the app idle, even when the padding at the end fails.
@@ -66,13 +68,15 @@ false stall.
 
 ## Finalization
 
-- Shorter than `min_duration_s` → discarded (a misfire, not a meeting). The length comes from the
+- A clean stop below `min_duration_s` discards the recording (a misfire, not a meeting). The length comes from the
   performance counter, not from the wall clock: a clock step never deletes a meeting.
 - A capture thread that does not stop within 10 s → no job. The folder stays in `.tmp/`, and
   recovery finalizes it once its files are quiet.
 - A silent track, a `sys` track with no packet, or a peak above 1.0 → a note in `meta.json` and a
   notification. The job is still emitted: half a meeting is better than none.
-- Then `meta.json`, then the rename into `inbox/`, then the worker starts.
+- Close devices and hide REC before the background save. Snapshot the language and capture details at stop.
+  The save computes hashes, writes `meta.json` and moves the job into `inbox/`.
+  A new recording can start during the save. Quit waits for pending saves.
 
 ## Crash recovery
 
@@ -90,8 +94,8 @@ At start and every 10 minutes while it does not record, the app examines the fol
 - A folder with a `meta.json` whose SHA-256 values match its tracks is a finished job whose move
   into `inbox/` failed (for example, Defender held a file). Recovery only moves it, so the
   declared language, the notes and the exact times stay. This check comes before the 60 s rule.
-- Any other folder whose audio has not changed for 60 s: a recording shorter than
-  `min_duration_s` (measured from the audio, not from the clock) is deleted. Otherwise recovery
+- Wait until every track has been quiet for 60 seconds. Only discard if all known tracks are measurable
+  and the longest is shorter than `min_duration_s`. Keep ambiguous audio for review. Otherwise recovery
   repairs the WAV headers, reads the format from the files, and writes
   `time_source: "derived-from-mtime"` and `language_source: "default"`. A damaged `sys.wav` goes
   to `.tmp/<job>.sys.damaged.wav`; the job continues with the microphone, as role `single`.
@@ -140,6 +144,8 @@ The worker treats a file older than `recording_state_ttl_s` (300 s) as "not reco
 Written from documentation, not yet measured on a real PC. Confirm each one and record the
 result here, including a negative result.
 
+- [ ] Start a second recording during a long save. Verify the REC indicator and recording state file.
+- [ ] Check the two disk warnings on a test volume. Verify that Quit waits for the last save.
 - [ ] Use a slow meeting device. Verify that the indicator is visible before the first
       microphone packet. Cancel from the menu and repeat with the panic shortcut.
       Verify that no job appears, including after a restart.

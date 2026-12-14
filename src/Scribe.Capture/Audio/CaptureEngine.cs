@@ -110,9 +110,10 @@ internal sealed class CaptureEngine
         bool sysStopped = sys?.Stop(StopTimeout) ?? true;
         var endedAt = DateTimeOffset.UtcNow;
         long stop = Now();
-        // After a microphone error the recording ended where the microphone track ends. Padding
-        // to "now" would add the time of the failure (for example a night of sleep) as silence.
-        if (mic.Error is not null) stop = Math.Min(stop, mic.Track.EndHns);
+        // Keep meeting audio that arrived after a microphone failure.
+        // Limit padding to recorded frames after sleep.
+        if (mic.Error is not null)
+            stop = Math.Min(stop, Math.Max(mic.Track.EndHns, sys?.Track.EndHns ?? _originHns));
 
         if (mic.Error is not null) errors.Add(mic.Error);
         if (sys?.Error is not null) errors.Add(sys.Error);

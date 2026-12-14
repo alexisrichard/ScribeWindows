@@ -18,6 +18,13 @@ internal sealed class RecordingController : IDisposable
     private readonly Timer _heartbeat = new();
     private readonly Timer _watchdog = new() { Interval = 5000 };
     private ProgressMonitor? _monitor;
+    private DiskBudget _disk = new();
+    private readonly HashSet<string> _saving = [];
+    private readonly HashSet<string> _discardAfterSave = [];
+    private bool _recovering;
+    public bool IsSaving => _saving.Count > 0 || _recovering;
+    public bool IsClosing { get; set; }
+
     private string? _staging;
     private string? _jobId;
     private CaptureTarget? _target;
@@ -94,7 +101,7 @@ internal sealed class RecordingController : IDisposable
     // owns the device waits and releases the streams before a cancelled start returns.
     private async void Begin(CaptureTarget? target, string label, string? startupNote)
     {
-        if (IsRecording) return;
+        if (IsRecording || IsClosing) return;
         using var startup = new CancellationTokenSource();
         _startup = startup;
         _startingAt = DateTimeOffset.UtcNow;
@@ -135,6 +142,7 @@ internal sealed class RecordingController : IDisposable
         _target = target;
         _startupNote = startupNote;
         _monitor = new ProgressMonitor(hasSys: target is not null);
+        _disk = new DiskBudget();
         _watchdog.Start();
         Log.Info($"recording {_jobId}: {label}, target {target?.ProcessName ?? "none (microphone only)"}");
         StateChanged?.Invoke();
@@ -261,7 +269,7 @@ internal sealed class RecordingController : IDisposable
         }
 
         // The monotonic length decides: a wall clock that stepped back must not delete a meeting.
-        if (result.Seconds < _config.MinDurationS)
+        if (result.Seconds < _config.MinDurationS && result.WriteError is null)
         {
             Log.Info($"discarding {result.Seconds:0.0} s capture (below {_config.MinDurationS} s)");
             Discard();   // a leftover carries the tombstone: recovery deletes it
@@ -273,23 +281,37 @@ internal sealed class RecordingController : IDisposable
         var (notes, notices) = CaptureReview.Review(result, _startupNote);
         if (reason is not null) notes.Add($"stopped by the app: {reason}");
         foreach (var notice in notices) _notify(notice);
+        _ = SaveAsync(_staging!, _jobId!, result, _target, notes, JobLanguage.Declared(Language), reason);
+    }
+
+    // Snapshot everything at stop. The next recording owns the engine and worker gate.
+    private async Task SaveAsync(string folder, string id, CaptureResult result, CaptureTarget? target,
+                                 List<string> notes, JobLanguage language, string? reason)
+    {
+        _saving.Add(id);
         try
         {
-            JobWriter.Finalize(_config, _staging!, _jobId!, result, _target?.ProcessName,
-                               _target?.AppName, notes, JobLanguage.Declared(Language));
+            await Task.Run(() => JobWriter.Finalize(_config, folder, id, result, target?.ProcessName,
+                                                     target?.AppName, notes, language));
+            if (_discardAfterSave.Contains(id)) return;
+            Log.Info($"job emitted: {id}");
+            _notify(new(reason is null ? "Meeting captured" : "Recording stopped and saved",
+                (reason is null ? "" : reason + ". ") + $"{result.Seconds / 60:0} min queued for transcription."));
+            JobQueued?.Invoke();
         }
         catch (Exception ex)
         {
-            // The audio stays in .tmp/ with its owner marker. If meta.json was written, recovery
-            // only finishes the move and keeps the declared language.
-            Log.Error($"failed to emit job {_jobId}: {ex.GetType().Name}");
-            _notify(new("Could not queue the recording", $"{ex.Message}. Scribe tries again in 10 minutes."));
-            return;
+            Log.Error($"failed to emit job {id}: {ex.GetType().Name}");
+            if (!_discardAfterSave.Contains(id))
+                _notify(new("Could not queue the recording", "Scribe tries again in 10 minutes."));
         }
-        Log.Info($"job emitted: {_jobId}");
-        _notify(new(reason is null ? "Meeting captured" : "Recording stopped and saved",
-            (reason is null ? "" : reason + ". ") + $"{result.Seconds / 60:0} min queued for transcription."));
-        JobQueued?.Invoke();
+        finally
+        {
+            if (_discardAfterSave.Remove(id))
+                ReportDiscard(JobWriter.Withdraw(_config, id), id);
+            _saving.Remove(id);
+            StateChanged?.Invoke();
+        }
     }
 
     /// <summary>
@@ -302,6 +324,12 @@ internal sealed class RecordingController : IDisposable
     {
         if (expectedJobId is not null && (!IsRecording || _jobId != expectedJobId))
         {
+            if (_saving.Contains(expectedJobId))
+            {
+                _discardAfterSave.Add(expectedJobId);
+                JobWriter.RequestDiscard(Path.Combine(_config.Tmp, expectedJobId));
+                return;
+            }
             ReportDiscard(JobWriter.Withdraw(_config, expectedJobId), expectedJobId);
             return;
         }
@@ -358,25 +386,38 @@ internal sealed class RecordingController : IDisposable
     /// Finalizes recordings left in .tmp/ (a crash, a move that failed, a partial discard).
     /// The app calls it at start and every 10 minutes while it does not record.
     /// </summary>
-    public void RecoverOrphans()
+    public async void RecoverOrphans()
     {
-        if (IsRecording) return;
+        if (IsRecording || IsSaving || IsClosing) return;
+        _recovering = true;
         List<Recovery.Outcome> outcomes;
         try
         {
-            outcomes = Recovery.RecoverOrphans(_config, DateTimeOffset.UtcNow, _staging);
+            // Only recover folders that existed before a new recording could start.
+            var candidates = Directory.Exists(_config.Tmp)
+                ? Directory.GetDirectories(_config.Tmp).Select(p => Path.GetFileName(p)).ToHashSet()
+                : new HashSet<string>();
+            outcomes = await Task.Run(() => Recovery.RecoverOrphans(_config, DateTimeOffset.UtcNow,
+                                                                      candidates: candidates));
         }
         catch (Exception ex)
         {
             Log.Error($"recovery failed: {ex.GetType().Name}");
             return;
         }
+        finally
+        {
+            _recovering = false;
+            StateChanged?.Invoke();
+        }
+        if (IsClosing) return;
         foreach (var outcome in outcomes)
         {
             if (outcome.Action != "skipped") Log.Info($"recovery {outcome.JobId}: {outcome.Action}");
             if (outcome.Action is "recovered" or "moved")
             {
-                _notify(new("Recovered a recording", $"{outcome.JobId} is now queued for transcription."));
+                _notify(new("Recovered a recording",
+                    $"{outcome.JobId} is now queued for transcription. {outcome.Detail}".TrimEnd()));
                 JobQueued?.Invoke();
             }
             else if (outcome.Action is "failed" or "left" && _reported.Add(outcome.JobId))
@@ -387,9 +428,19 @@ internal sealed class RecordingController : IDisposable
         }
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool GetDiskFreeSpaceEx(string directory, out long available,
+                                                  out long total, out long free);
+
     private void CheckProgress()
     {
         if (!IsRecording || _monitor is null) return;
+        if (_staging is not null && GetDiskFreeSpaceEx(_staging, out long available, out _, out _)
+            && _disk.Check(available, WasapiStream.SampleRate * 2L * (_engine.IsMicOnly ? 1 : 2)) is int minutes)
+        {
+            string estimate = minutes == 0 ? "Less than one minute" : $"About {minutes} min";
+            _notify(new("Low disk space", $"{estimate} of recording left. Free space or stop and save."));
+        }
         string? micError = _engine.MicError, sysError = _engine.SysError;
         var verdict = _monitor.Check(TimeSpan.FromMilliseconds(Environment.TickCount64),
                                      _engine.PrimaryFrames, _engine.SysWindowPeak, micError, sysError);

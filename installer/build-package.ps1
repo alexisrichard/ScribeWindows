@@ -45,6 +45,12 @@ Copy-Item (Join-Path $PSScriptRoot 'README.txt'), (Join-Path $PSScriptRoot 'Inst
 # The starter files for the note treatment (docs/AGENT-SETUP.md, phase 4).
 Copy-Item (Join-Path $root 'vault-kit') $stage -Recurse
 
+$payload = @{}
+foreach ($item in Get-ChildItem -LiteralPath $stage -File) {
+    $payload[$item.Name] = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+}
+[IO.File]::WriteAllText((Join-Path $stage 'payload.json'), ($payload | ConvertTo-Json))
+
 $zip = Join-Path $Output "ScribeWindows-$version.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
